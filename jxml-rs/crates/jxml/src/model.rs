@@ -12,9 +12,11 @@
 //! whole hidden vector with per-layer weights, then rotated per head in the
 //! half-split (GPT-NeoX / HF `rotate_half`) layout.
 
+use crate::expert_store::{ExpertKind, ExpertKey, ExpertRef, ExpertStore, PlaneLoc};
 use crate::gguf::{GgmlType, GgufFile, MetaValue};
 use crate::quant::{dequantize, dot_q4_0_q8, dot_q6_k_q8, dot_q8_0_q8, dot_quant, Q8Vec};
 use std::io;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct MoeConfig {
@@ -138,6 +140,17 @@ pub struct QMat {
 }
 
 impl QMat {
+    pub fn new(rows: usize, cols: usize, ty: GgmlType, data: Vec<u8>) -> Self {
+        let row_bytes = ty.row_bytes(cols);
+        Self {
+            rows,
+            cols,
+            ty,
+            data,
+            row_bytes,
+        }
+    }
+
     /// y = x * W^T  (x: [cols], y: [rows])
     ///
     /// The activation is quantized once, then every row is an integer dot
@@ -250,23 +263,50 @@ impl Rope {
     }
 }
 
+/// Where an FFN matrix lives: held in memory, or fetched from the expert
+/// store on demand.
+pub enum Weights {
+    Resident(QMat),
+    Streamed(ExpertRef),
+}
+
+impl Weights {
+    pub fn rows(&self) -> usize {
+        match self {
+            Weights::Resident(m) => m.rows,
+            Weights::Streamed(r) => r.rows(),
+        }
+    }
+
+    /// Run `f` on the matrix, loading it first when it is streamed.
+    fn with<R>(&self, f: impl FnOnce(&QMat) -> R) -> io::Result<R> {
+        match self {
+            Weights::Resident(m) => Ok(f(m)),
+            Weights::Streamed(r) => {
+                let m = r.acquire()?;
+                Ok(f(&m))
+            }
+        }
+    }
+}
+
 pub struct Ffn {
-    pub gate: QMat,
-    pub up: QMat,
-    pub down: QMat,
+    pub gate: Weights,
+    pub up: Weights,
+    pub down: Weights,
 }
 
 impl Ffn {
-    pub fn forward(&self, x: &[f32], out: &mut [f32]) {
-        let n_ff = self.gate.rows;
+    pub fn forward(&self, x: &[f32], out: &mut [f32]) -> io::Result<()> {
+        let n_ff = self.gate.rows();
         let mut g = vec![0f32; n_ff];
         let mut u = vec![0f32; n_ff];
-        self.gate.matvec(x, &mut g);
-        self.up.matvec(x, &mut u);
+        self.gate.with(|m| m.matvec(x, &mut g))?;
+        self.up.with(|m| m.matvec(x, &mut u))?;
         for i in 0..n_ff {
             g[i] = silu(g[i]) * u[i];
         }
-        self.down.matvec(&g, out);
+        self.down.with(|m| m.matvec(&g, out))
     }
 }
 
@@ -297,6 +337,16 @@ pub struct MoeModel {
     pub kv: Vec<(Vec<f32>, Vec<f32>)>,
     /// number of positions already in the cache
     pub pos: usize,
+    /// expert streaming store, when expert weights are not resident
+    pub store: Option<Arc<ExpertStore>>,
+}
+
+/// How a model's weights are held in memory.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadOptions {
+    /// MiB of expert planes to cache when streaming them from disk.
+    /// `None` keeps every expert resident.
+    pub expert_cache_mb: Option<usize>,
 }
 
 fn load_tensor_f32(g: &GgufFile, name: &str) -> io::Result<(Vec<u64>, Vec<f32>)> {
@@ -371,10 +421,68 @@ fn load_experts(
         .collect())
 }
 
+/// Describe a 3-D expert tensor `[cols, rows, n_expert]` as one streamed plane
+/// per expert, without reading any weights yet.
+#[allow(clippy::too_many_arguments)]
+fn stream_experts(
+    g: &GgufFile,
+    name: &str,
+    kind: ExpertKind,
+    layer: usize,
+    store: &Arc<ExpertStore>,
+    n_expert: usize,
+    cols: usize,
+    rows: usize,
+) -> io::Result<Vec<Weights>> {
+    let info = g
+        .tensor(name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("tensor {name}")))?;
+    let dims = &info.dims;
+    let want = [cols as u64, rows as u64, n_expert as u64];
+    if dims.as_slice() != want {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{name}: dims {dims:?} != {want:?}"),
+        ));
+    }
+    let row_bytes = info.ggml_type.row_bytes(cols);
+    let plane = (row_bytes * rows) as u64;
+    let base = g.data_start + info.offset;
+    Ok((0..n_expert)
+        .map(|e| {
+            let loc = PlaneLoc {
+                offset: base + e as u64 * plane,
+                rows,
+                cols,
+                ty: info.ggml_type,
+                row_bytes,
+            };
+            let key = ExpertKey {
+                layer,
+                kind,
+                expert: e,
+            };
+            Weights::Streamed(ExpertRef::new(store.clone(), key, loc))
+        })
+        .collect())
+}
+
 impl MoeModel {
     pub fn load(path: impl AsRef<std::path::Path>) -> io::Result<Self> {
+        Self::load_with(path, LoadOptions::default())
+    }
+
+    pub fn load_with(
+        path: impl AsRef<std::path::Path>,
+        opts: LoadOptions,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
         let g = GgufFile::open(path)?;
         let cfg = MoeConfig::from_gguf(&g)?;
+        let store = match opts.expert_cache_mb {
+            Some(mb) => Some(Arc::new(ExpertStore::open(path, mb)?)),
+            None => None,
+        };
         let token_embd = load_mat(&g, "token_embd.weight")?;
         if token_embd.rows != cfg.vocab_size || token_embd.cols != cfg.n_embd {
             return Err(io::Error::new(
@@ -388,15 +496,43 @@ impl MoeModel {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
             let p = |n: &str| format!("blk.{l}.{n}");
-            let gates = load_experts(&g, &p("ffn_gate_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
-            let ups = load_experts(&g, &p("ffn_up_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
-            let downs = load_experts(&g, &p("ffn_down_exps.weight"), cfg.n_expert, cfg.n_ff_exp, cfg.n_embd)?;
-            let experts = gates
-                .into_iter()
-                .zip(ups)
-                .zip(downs)
-                .map(|((gate, up), down)| Ffn { gate, up, down })
-                .collect();
+            let experts: Vec<Ffn> = match &store {
+                Some(store) => {
+                    let gates = stream_experts(
+                        &g, &p("ffn_gate_exps.weight"), ExpertKind::Gate, l, store,
+                        cfg.n_expert, cfg.n_embd, cfg.n_ff_exp,
+                    )?;
+                    let ups = stream_experts(
+                        &g, &p("ffn_up_exps.weight"), ExpertKind::Up, l, store,
+                        cfg.n_expert, cfg.n_embd, cfg.n_ff_exp,
+                    )?;
+                    let downs = stream_experts(
+                        &g, &p("ffn_down_exps.weight"), ExpertKind::Down, l, store,
+                        cfg.n_expert, cfg.n_ff_exp, cfg.n_embd,
+                    )?;
+                    gates
+                        .into_iter()
+                        .zip(ups)
+                        .zip(downs)
+                        .map(|((gate, up), down)| Ffn { gate, up, down })
+                        .collect()
+                }
+                None => {
+                    let gates = load_experts(&g, &p("ffn_gate_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
+                    let ups = load_experts(&g, &p("ffn_up_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
+                    let downs = load_experts(&g, &p("ffn_down_exps.weight"), cfg.n_expert, cfg.n_ff_exp, cfg.n_embd)?;
+                    gates
+                        .into_iter()
+                        .zip(ups)
+                        .zip(downs)
+                        .map(|((gate, up), down)| Ffn {
+                            gate: Weights::Resident(gate),
+                            up: Weights::Resident(up),
+                            down: Weights::Resident(down),
+                        })
+                        .collect()
+                }
+            };
             let optional_vec = |name: &str| -> io::Result<Option<Vec<f32>>> {
                 if g.tensor(&p(name)).is_none() {
                     return Ok(None);
@@ -405,9 +541,9 @@ impl MoeModel {
             };
             let shared = if g.tensor(&p("ffn_gate.weight")).is_some() {
                 Some(Ffn {
-                    gate: load_qmat(&g, &p("ffn_gate.weight"))?,
-                    up: load_qmat(&g, &p("ffn_up.weight"))?,
-                    down: load_qmat(&g, &p("ffn_down.weight"))?,
+                    gate: Weights::Resident(load_qmat(&g, &p("ffn_gate.weight"))?),
+                    up: Weights::Resident(load_qmat(&g, &p("ffn_up.weight"))?),
+                    down: Weights::Resident(load_qmat(&g, &p("ffn_down.weight"))?),
                 })
             } else {
                 None
@@ -439,6 +575,7 @@ impl MoeModel {
             kv,
             cfg,
             pos: 0,
+            store,
         })
     }
 
@@ -448,7 +585,7 @@ impl MoeModel {
 
     /// Run one token through the model at the current position and return
     /// the vocabulary logits. Advances the position.
-    pub fn forward(&mut self, token: u32) -> Vec<f32> {
+    pub fn forward(&mut self, token: u32) -> io::Result<Vec<f32>> {
         let cfg = &self.cfg;
         let n_embd = cfg.n_embd;
         let n_head = cfg.n_head;
@@ -533,10 +670,9 @@ impl MoeModel {
                 top.par_iter()
                     .map(|&e| {
                         let mut o = vec![0f32; n_embd];
-                        layer.experts[e].forward(&h, &mut o);
-                        o
+                        layer.experts[e].forward(&h, &mut o).map(|()| o)
                     })
-                    .collect()
+                    .collect::<io::Result<Vec<_>>>()?
             };
             for (k, &e) in top.iter().enumerate() {
                 let w = logits[e] / wsum;
@@ -547,7 +683,7 @@ impl MoeModel {
             }
             if let Some(shared) = &layer.shared {
                 let mut e_out = vec![0f32; n_embd];
-                shared.forward(&h, &mut e_out);
+                shared.forward(&h, &mut e_out)?;
                 for i in 0..n_embd {
                     moe_out[i] += e_out[i];
                 }
@@ -561,6 +697,6 @@ impl MoeModel {
         let mut logits = vec![0f32; self.output.rows];
         self.output.matvec(&h, &mut logits);
         self.pos += 1;
-        logits
+        Ok(logits)
     }
 }

@@ -1,7 +1,7 @@
 //! `jxml`: load an OLMoE GGUF and generate text with it.
 
 use jxml::gguf::{GgufFile, MetaValue};
-use jxml::model::MoeModel;
+use jxml::model::{LoadOptions, MoeModel};
 use jxml::sample::{sample, Rng, SampleParams};
 use jxml::tokenizer::{BpeConfig, Tokenizer};
 use std::io::{self, Write};
@@ -19,6 +19,8 @@ options:
       --top-p <F>        nucleus sampling threshold (default 0.9)
   -n, --max-tokens <N>   tokens to generate (default 256)
       --seed <N>         sampling seed (default 0x5eed)
+      --expert-cache <MB>  stream experts from disk through an MB-sized cache
+                           instead of keeping them all resident
       --info             print the GGUF's metadata and tensors, then exit
   -h, --help             show this help";
 
@@ -28,6 +30,7 @@ struct Args {
     params: SampleParams,
     max_tokens: usize,
     seed: u64,
+    expert_cache_mb: Option<usize>,
     info: bool,
 }
 
@@ -39,6 +42,7 @@ impl Args {
             params: SampleParams::default(),
             max_tokens: 256,
             seed: 0x5eed,
+            expert_cache_mb: None,
             info: false,
         };
         let mut it = std::env::args().skip(1);
@@ -62,6 +66,13 @@ impl Args {
                     a.max_tokens = value!().parse().map_err(|e| format!("--max-tokens: {e}"))?
                 }
                 "--seed" => a.seed = value!().parse().map_err(|e| format!("--seed: {e}"))?,
+                "--expert-cache" => {
+                    a.expert_cache_mb = Some(
+                        value!()
+                            .parse()
+                            .map_err(|e| format!("--expert-cache: {e}"))?,
+                    )
+                }
                 "--info" => a.info = true,
                 "-h" | "--help" => {
                     println!("{USAGE}");
@@ -159,7 +170,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("loading {} ...", args.model);
     let t0 = Instant::now();
-    let mut model = MoeModel::load(&args.model)?;
+    let opts = LoadOptions {
+        expert_cache_mb: args.expert_cache_mb,
+    };
+    let mut model = MoeModel::load_with(&args.model, opts)?;
     let c = &model.cfg;
     eprintln!(
         "loaded in {:.1}s: {} layers, {} heads ({} kv), {} experts ({} per token), \
@@ -182,7 +196,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut logits = Vec::new();
     for &id in &ids {
-        logits = model.forward(id);
+        logits = model.forward(id)?;
     }
 
     let mut rng = Rng::new(args.seed);
@@ -206,7 +220,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if Some(next) == tok.eos {
             break;
         }
-        logits = model.forward(next);
+        logits = model.forward(next)?;
     }
     println!();
 
@@ -215,6 +229,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "{generated} tokens in {dt:.2}s ({:.1} tok/s)",
         generated as f32 / dt.max(1e-6)
     );
+    if let Some(store) = &model.store {
+        eprintln!("{}", store.stats());
+    }
     Ok(())
 }
 
