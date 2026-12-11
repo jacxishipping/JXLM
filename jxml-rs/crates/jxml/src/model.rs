@@ -592,6 +592,9 @@ pub struct Layer {
     pub ffn_norm: Vec<f32>,
     /// router of a MoE layer (absent in a dense layer)
     pub router: Option<QMat>,
+    /// per-expert selection bias added to the router scores before top-k
+    /// (glm-dsa's `exp_probs_b`): it ranks experts, it does not weight them
+    pub router_bias: Option<Vec<f32>>,
     pub experts: Vec<Ffn>,
     /// shared expert FFN (absent in models without one)
     pub shared: Option<Ffn>,
@@ -949,6 +952,24 @@ impl MoeModel {
             } else {
                 None
             };
+            // glm-dsa's exp_probs_b: a per-expert bias that ranks the experts
+            // for top-k without weighting them
+            let router_bias = if has_router && g.tensor(&p("exp_probs_b.bias")).is_some() {
+                let (_, b) = load_tensor_f32(&g, &p("exp_probs_b.bias"))?;
+                if b.len() != cfg.n_expert {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: exp_probs_b has {} entries, expected {}",
+                            b.len(),
+                            cfg.n_expert
+                        ),
+                    ));
+                }
+                Some(b)
+            } else {
+                None
+            };
             if !has_router && dense.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1157,6 +1178,7 @@ impl MoeModel {
                 k_norm: optional_vec("attn_k_norm.weight")?,
                 ffn_norm: load_tensor_f32(&g, &p("ffn_norm.weight"))?.1,
                 router,
+                router_bias,
                 experts,
                 shared,
                 dense,
@@ -1448,7 +1470,14 @@ impl MoeModel {
                     softmax(&mut logits);
                 }
                 let mut order: Vec<usize> = (0..cfg.n_expert).collect();
-                order.sort_unstable_by(|&a, &c| logits[c].total_cmp(&logits[a]));
+                // the selection bias ranks the experts (sigmoid routers only,
+                // as upstream), while the weights stay the plain scores
+                let bias = layer.router_bias.as_ref().filter(|_| cfg.router_sigmoid);
+                order.sort_unstable_by(|&a, &c| {
+                    let ka = logits[a] + bias.map_or(0.0, |b| b[a]);
+                    let kc = logits[c] + bias.map_or(0.0, |b| b[c]);
+                    kc.total_cmp(&ka)
+                });
                 let top = &order[..cfg.n_expert_used];
                 let wsum: f32 = if cfg.norm_topk {
                     top.iter().map(|&e| logits[e]).sum()
@@ -1762,6 +1791,7 @@ mod tests {
                         k_norm: None,
                         ffn_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
                         router: Some(f32_mat(s, n_expert, n_embd, 0.5)),
+                        router_bias: None,
                         dense: None,
                         experts: (0..n_expert)
                             .map(|_| Ffn {
@@ -2294,6 +2324,7 @@ mod tests {
         eps: f32,
         logit_scale: f32,
         softcap: f32,
+        router_bias: Vec<f32>,
         embd: Vec<f32>,
         out_norm: Vec<f32>,
         layers: Vec<FlintLayer>,
@@ -2367,6 +2398,7 @@ mod tests {
                 eps: 1e-5,
                 logit_scale: 1.25,
                 softcap: 5.0,
+                router_bias: vec![0.0; n_expert],
                 embd: r.vec(vocab * n_embd, 0.4),
                 out_norm: r.unit(n_embd),
                 layers,
@@ -2463,7 +2495,9 @@ mod tests {
                                     .map(|&s| sigmoid(s))
                                     .collect();
                             let mut order: Vec<usize> = (0..n_expert).collect();
-                            order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                            // the bias only ranks, the weights stay the scores
+                            let rank = |i: usize| scores[i] + self.router_bias[i];
+                            order.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
                             let top = &order[..n_used];
                             let wsum: f32 = top.iter().map(|&i| scores[i]).sum();
                             let mut moe = vec![0f32; e];
@@ -2619,6 +2653,7 @@ mod tests {
                 ("blk.1.ffn_norm.weight", vec![e as u64], &l1.ffn_norm),
                 ("blk.1.ffn_post_norm.weight", vec![e as u64], pf),
                 ("blk.1.ffn_gate_inp.weight", vec![e as u64, ne], router),
+                ("blk.1.exp_probs_b.bias", vec![ne], &self.router_bias),
                 ("blk.1.ffn_gate_exps.weight", vec![e as u64, ffe, ne], &eg),
                 ("blk.1.ffn_up_exps.weight", vec![e as u64, ffe, ne], &eu),
                 ("blk.1.ffn_down_exps.weight", vec![ffe, e as u64, ne], &ed),
@@ -2673,6 +2708,40 @@ mod tests {
                 "logit {i}: {a} != {b}"
             );
         }
+
+        // A nonzero selection bias re-ranks the experts; the reference applies
+        // the same rule, so the outputs must still agree exactly (and the
+        // weights must stay the plain scores, as the reference weights them).
+        let mut flipped = 0;
+        for e in 0..fixture.n_expert {
+            let mut bias = vec![0.0; fixture.n_expert];
+            bias[e] = 1000.0;
+            let mut biased = FlintFixture::new();
+            biased.router_bias = bias.clone();
+            let path =
+                std::env::temp_dir().join(format!("jxml-flint-bias-{}.gguf", std::process::id()));
+            biased.write_gguf(&path);
+            let loaded = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+                let mut model = MoeModel::load(&path)?;
+                let logits = model.forward_tokens(&[5, 1, 4, 2])?;
+                Ok((model, logits))
+            })();
+            std::fs::remove_file(&path).ok();
+            let (model, got) = loaded.unwrap();
+            assert_eq!(model.layers[1].router_bias.as_deref(), Some(&bias[..]));
+            if got.iter().zip(&logits).any(|(a, b)| (a - b).abs() > 1e-3) {
+                flipped += 1;
+            }
+            let want = biased.forward(&[5, 1, 4, 2]);
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                    "bias {bias:?}, logit {i}: {a} != {b}"
+                );
+            }
+        }
+        // the expert that would otherwise be left out must be forced in
+        assert!(flipped >= 1, "no bias changed the selection");
     }
 
     /// A one-layer MLA model: compressed KV latent, query LoRA, absorbed
