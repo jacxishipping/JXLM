@@ -41,6 +41,9 @@ pub struct MoeConfig {
     pub vocab_size: usize,
     pub n_ctx: usize,
     pub rms_eps: f32,
+    /// epsilon of the weightless post-norms (`post_norm_epsilon`); equals
+    /// `rms_eps` when the file has none
+    pub post_eps: f32,
     pub rope_theta: f32,
     /// renormalize the top-K routing probabilities to sum to 1
     /// (`norm_topk_prob`; false for OLMoE)
@@ -56,6 +59,11 @@ pub struct MoeConfig {
     /// routed expert outputs are scaled by this before the shared expert is
     /// added (`expert_weights_scale`)
     pub routed_scale: f32,
+    /// the router logits are multiplied by this before the gating function
+    /// (Muse Spark's `output_multiplier`, which also scales the logits)
+    pub router_scale: f32,
+    /// RMS-normalise the token embedding without a weight (Muse Spark)
+    pub embed_norm: bool,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -68,6 +76,7 @@ const SUPPORTED_ARCHS: &[&str] = &[
     "flint",
     "lfm3",
     "mistral-large4",
+    "muse-spark",
     "olmoe",
     "qwen3",
     "qwen3moe",
@@ -79,7 +88,6 @@ const SUPPORTED_ARCHS: &[&str] = &[
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
         "qwen35" | "qwen35moe" => "its layers mix DeltaNet linear attention with gated attention",
-        "muse-spark" => "latent MoE, weightless post-norms and gated residuals",
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
         "kimi-k3" => "Kimi delta attention",
         "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
@@ -107,8 +115,9 @@ impl MoeConfig {
     pub fn rope_layout(arch: &str) -> RopeLayout {
         match arch {
             // LFM3 rotates the pairs (j, j + head_dim/2) on a prefix of the
-            // head only, which is the HF layout
-            "olmoe" | "lfm3" => RopeLayout::HalfSplit,
+            // head only, which is the HF layout; Muse Spark stores
+            // llama.cpp-permuted rotary rows, which the loader un-permutes
+            "olmoe" | "lfm3" | "muse-spark" => RopeLayout::HalfSplit,
             _ => RopeLayout::Interleaved,
         }
     }
@@ -145,6 +154,15 @@ impl MoeConfig {
         let n_head = get_u(&p("attention.head_count"))?;
         let n_expert = get_u(&p("expert_count")).unwrap_or(0);
         let n_ff = get_u(&p("feed_forward_length"))?;
+        let rms_eps = g
+            .get_meta(&p("attention.layer_norm_rms_epsilon"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1e-5);
+        let logit_scale = g
+            .get_meta(&p("logit_scale"))
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1.0);
+        let muse = arch == "muse-spark";
         Ok(Self {
             arch: arch.clone(),
             n_embd,
@@ -173,10 +191,11 @@ impl MoeConfig {
                 .map(|a| a.len())
                 .unwrap_or(0),
             n_ctx: get_u(&p("context_length")).unwrap_or(2048),
-            rms_eps: g
-                .get_meta(&p("attention.layer_norm_rms_epsilon"))
+            rms_eps,
+            post_eps: g
+                .get_meta(&p("post_norm_epsilon"))
                 .and_then(|v| v.as_f32())
-                .unwrap_or(1e-5),
+                .unwrap_or(rms_eps),
             rope_theta: g
                 .get_meta(&p("rope.freq_base"))
                 .and_then(|v| v.as_f32())
@@ -190,10 +209,7 @@ impl MoeConfig {
                 .get_meta(&p("expert_gating_func"))
                 .and_then(|v| v.as_u64())
                 .is_some_and(|v| v == 2),
-            logit_scale: g
-                .get_meta(&p("logit_scale"))
-                .and_then(|v| v.as_f32())
-                .unwrap_or(1.0),
+            logit_scale,
             logit_softcap: g
                 .get_meta(&p("final_logit_softcapping"))
                 .and_then(|v| v.as_f32())
@@ -202,6 +218,10 @@ impl MoeConfig {
                 .get_meta(&p("expert_weights_scale"))
                 .and_then(|v| v.as_f32())
                 .unwrap_or(1.0),
+            // Muse Spark scales its router logits by the same multiplier it
+            // applies to the output logits
+            router_scale: if muse { logit_scale } else { 1.0 },
+            embed_norm: muse,
         })
     }
 }
@@ -385,13 +405,71 @@ pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(w).map(|(&v, &g)| v * scale * g).collect()
 }
 
-/// RMS-norm every row of a batch in place: the sandwich norm some families
-/// put on a sublayer's output before its residual.
-fn post_norm(xs: &mut [f32], w: Option<&[f32]>, batch: usize, n: usize, eps: f32) {
-    let Some(w) = w else { return };
-    for b in 0..batch {
-        let r = rmsnorm(&xs[b * n..(b + 1) * n], w, eps);
-        xs[b * n..(b + 1) * n].copy_from_slice(&r);
+/// RMS-norm without a weight: `x / rms(x)`.
+pub fn rmsnorm_plain(x: &[f32], eps: f32) -> Vec<f32> {
+    let mut ss = 0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let scale = 1.0 / (ss / x.len() as f32 + eps).sqrt();
+    x.iter().map(|&v| v * scale).collect()
+}
+
+/// RMS-norm of a scaled vector: `x * s / rms(x * s)`.
+pub fn rmsnorm_scaled(x: &[f32], s: &[f32], eps: f32) -> Vec<f32> {
+    let mut ss = 0f32;
+    for (&v, &g) in x.iter().zip(s) {
+        let y = v * g;
+        ss += y * y;
+    }
+    let scale = 1.0 / (ss / x.len() as f32 + eps).sqrt();
+    x.iter().zip(s).map(|(&v, &g)| v * g * scale).collect()
+}
+
+/// The norm some families put on a sublayer's output before its residual.
+#[derive(Debug, Clone)]
+pub enum PostNorm {
+    /// plain RMSNorm, no weight (Muse Spark's attention output)
+    Plain,
+    /// RMSNorm of the output scaled by the weight (Muse Spark's FFN output)
+    Scaled(Vec<f32>),
+    /// RMSNorm times the weight (Flint)
+    Weighted(Vec<f32>),
+}
+
+impl PostNorm {
+    fn apply(&self, xs: &mut [f32], batch: usize, n: usize, cfg: &MoeConfig) {
+        for b in 0..batch {
+            let row = &xs[b * n..(b + 1) * n];
+            let r = match self {
+                PostNorm::Plain => rmsnorm_plain(row, cfg.post_eps),
+                PostNorm::Scaled(w) => rmsnorm_scaled(row, w, cfg.post_eps),
+                PostNorm::Weighted(w) => rmsnorm(row, w, cfg.rms_eps),
+            };
+            xs[b * n..(b + 1) * n].copy_from_slice(&r);
+        }
+    }
+}
+
+/// Apply an optional [`PostNorm`] to every row of a batch in place.
+fn post_norm(xs: &mut [f32], norm: Option<&PostNorm>, batch: usize, n: usize, cfg: &MoeConfig) {
+    let Some(norm) = norm else { return };
+    norm.apply(xs, batch, n, cfg);
+}
+
+/// Add a sublayer's output back to the residual stream, either plainly
+/// (`x += out`) or through a gate (`x = alpha * x + beta * out`).
+fn add_residual(x: &mut [f32], out: &[f32], gate: Option<&(Vec<f32>, Vec<f32>)>, n: usize) {
+    let Some((alpha, beta)) = gate else {
+        for (a, b) in x.iter_mut().zip(out) {
+            *a += b;
+        }
+        return;
+    };
+    for (row, o) in x.chunks_mut(n).zip(out.chunks(n)) {
+        for d in 0..n {
+            row[d] = alpha[d] * row[d] + beta[d] * o[d];
+        }
     }
 }
 
@@ -410,6 +488,52 @@ pub fn qk_norm(x: &mut [f32], w: &[f32], n_head: usize, eps: f32) {
         let n = rmsnorm(x, w, eps);
         x.copy_from_slice(&n);
     }
+}
+
+/// Undo llama.cpp's rotary permutation on a q/k projection, in place.
+///
+/// The converter interleaves each head's rotary pairs, so the stored row
+/// `j*half + i` of a head holds the element meant for `2*i + j`; HF-layout
+/// rope needs them swapped back. Only whole rows move, so this works on a
+/// quantized matrix too.
+fn unpermute_rope_rows(m: &mut QMat, heads: usize, hd: usize) -> io::Result<()> {
+    if m.rows != heads * hd || !hd.is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot un-permute rope on {} rows for {heads} heads of {hd}",
+                m.rows
+            ),
+        ));
+    }
+    let (rb, half) = (m.row_bytes, hd / 2);
+    let mut tmp = vec![0u8; hd * rb];
+    for h in 0..heads {
+        tmp.copy_from_slice(&m.data[h * hd * rb..(h + 1) * hd * rb]);
+        for d in 0..hd {
+            let src = 2 * (d % half) + d / half;
+            let dst = h * hd + d;
+            m.data[dst * rb..(dst + 1) * rb].copy_from_slice(&tmp[src * rb..(src + 1) * rb]);
+        }
+    }
+    Ok(())
+}
+
+/// The same un-permutation on a per-head norm vector.
+fn unpermute_rope_vec(w: &mut [f32]) -> io::Result<()> {
+    let hd = w.len();
+    if !hd.is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cannot un-permute rope on a {hd}-wide norm"),
+        ));
+    }
+    let half = hd / 2;
+    let tmp = w.to_vec();
+    for d in 0..hd {
+        w[d] = tmp[2 * (d % half) + d / half];
+    }
+    Ok(())
 }
 
 pub fn softmax(x: &mut [f32]) {
@@ -709,9 +833,9 @@ pub struct Layer {
     /// `attn_out *= sigmoid(gate)` (Qwen3.5)
     pub attn_gate: bool,
     /// norm of the attention output, applied before its residual
-    pub post_attn_norm: Option<Vec<f32>>,
+    pub post_attn_norm: Option<PostNorm>,
     /// norm of the FFN output, applied before its residual
-    pub post_ffn_norm: Option<Vec<f32>>,
+    pub post_ffn_norm: Option<PostNorm>,
     /// sigmoid gate of the shared expert (hidden -> 1)
     pub shared_gate: Option<QMat>,
     /// MLA attention; `wq`/`wk`/`wv`/`wo` are unused placeholders when set
@@ -719,9 +843,36 @@ pub struct Layer {
     /// short convolution instead of attention; `wq`/`wk`/`wv`/`wo` are
     /// unused placeholders and the layer neither rotates nor caches KV
     pub shortconv: Option<ShortConv>,
-    /// per-head sigmoid gate of the attention output (LFM3's
-    /// `attn_gate`, hidden -> n_head), broadcast over each head's width
+    /// sigmoid gate of the attention output: [n_head, n_embd], one scalar
+    /// per head broadcast over its width (LFM3), or
+    /// [n_head * head_dim, n_embd], elementwise over the concatenated heads
+    /// (Muse Spark)
     pub head_gate: Option<QMat>,
+    /// weightless per-head RMSNorm of the attention output, before the gate
+    /// (Muse Spark)
+    pub attn_out_norm: bool,
+    /// gates of the attention residual `(alpha, beta)`:
+    /// `x = alpha * x + beta * attn` (Muse Spark)
+    pub attn_resid: Option<(Vec<f32>, Vec<f32>)>,
+    /// gates of the FFN residual (Muse Spark)
+    pub ffn_resid: Option<(Vec<f32>, Vec<f32>)>,
+    /// low-rank projections around the experts (Muse Spark)
+    pub latent: Option<LatentMoe>,
+}
+
+/// Muse Spark's latent mixture of experts: the experts read a projection of
+/// the layer input rather than the input itself, and their outputs are
+/// projected back up.
+pub struct LatentMoe {
+    /// [latent, n_embd]
+    pub down: QMat,
+    /// [n_embd, latent]
+    pub up: QMat,
+    /// norm in front of the experts, applied with `rms_eps`
+    pub pre_norm: Vec<f32>,
+    /// norm of every expert's output, scaled first and applied with
+    /// `post_eps`
+    pub post_norm: Vec<f32>,
 }
 
 pub struct MoeModel {
@@ -1003,6 +1154,24 @@ impl MoeModel {
                     ),
                 ));
             }
+            // Muse Spark's experts run on a projected latent, so their
+            // input and output width is the latent's, not the model's.
+            let latent_down = if g.tensor(&p("ffn_latent_down.weight")).is_some() {
+                let m = load_qmat(&g, &p("ffn_latent_down.weight"))?;
+                if m.cols != cfg.n_embd {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: ffn_latent_down is {}x{}, expected [latent, {}]",
+                            m.rows, m.cols, cfg.n_embd
+                        ),
+                    ));
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let expert_width = latent_down.as_ref().map_or(cfg.n_embd, |m| m.rows);
             let experts: Vec<Ffn> = if has_experts {
                 match &store {
                     Some(store) => {
@@ -1013,7 +1182,7 @@ impl MoeModel {
                             l,
                             store,
                             cfg.n_expert,
-                            cfg.n_embd,
+                            expert_width,
                             cfg.n_ff_exp,
                         )?;
                         let ups = stream_experts(
@@ -1023,7 +1192,7 @@ impl MoeModel {
                             l,
                             store,
                             cfg.n_expert,
-                            cfg.n_embd,
+                            expert_width,
                             cfg.n_ff_exp,
                         )?;
                         let downs = stream_experts(
@@ -1034,7 +1203,7 @@ impl MoeModel {
                             store,
                             cfg.n_expert,
                             cfg.n_ff_exp,
-                            cfg.n_embd,
+                            expert_width,
                         )?;
                         gates
                             .into_iter()
@@ -1048,14 +1217,14 @@ impl MoeModel {
                             &g,
                             &p("ffn_gate_exps.weight"),
                             cfg.n_expert,
-                            cfg.n_embd,
+                            expert_width,
                             cfg.n_ff_exp,
                         )?;
                         let ups = load_experts(
                             &g,
                             &p("ffn_up_exps.weight"),
                             cfg.n_expert,
-                            cfg.n_embd,
+                            expert_width,
                             cfg.n_ff_exp,
                         )?;
                         let downs = load_experts(
@@ -1063,7 +1232,7 @@ impl MoeModel {
                             &p("ffn_down_exps.weight"),
                             cfg.n_expert,
                             cfg.n_ff_exp,
-                            cfg.n_embd,
+                            expert_width,
                         )?;
                         gates
                             .into_iter()
@@ -1172,10 +1341,17 @@ impl MoeModel {
             } else {
                 None
             };
-            let rotary = rope_pattern
-                .as_ref()
-                .and_then(|r| r.get(l).copied())
-                .unwrap_or(true);
+            // Muse Spark's full-attention layers are NoPE (their
+            // layer_rope_theta is 0), which the file expresses only through
+            // the sliding pattern.
+            let rotary = if cfg.arch == "muse-spark" {
+                sliding_layer
+            } else {
+                rope_pattern
+                    .as_ref()
+                    .and_then(|r| r.get(l).copied())
+                    .unwrap_or(true)
+            };
             let rope_dim = rope_dims
                 .as_ref()
                 .and_then(|d| d.get(l).copied())
@@ -1386,7 +1562,7 @@ impl MoeModel {
             // An MLA layer has no plain q/k/v/output projections: its
             // attention lives in the `Mla` above, so the slots get stubs.
             let stub = || QMat::new(1, 1, GgmlType::F32, vec![0u8; 4]);
-            let (wq, wk, wv, wo) = if mla.is_some() || is_conv {
+            let (mut wq, mut wk, wv, wo) = if mla.is_some() || is_conv {
                 (stub(), stub(), stub(), stub())
             } else {
                 (
@@ -1396,6 +1572,13 @@ impl MoeModel {
                     load_qmat(&g, &p("attn_output.weight"))?,
                 )
             };
+            // Muse Spark stores its rotary rows in llama.cpp's permuted
+            // order: swap them back so the HF-layout rope pairs
+            // (j, j + head_dim/2).
+            if cfg.arch == "muse-spark" && mla.is_none() && !is_conv {
+                unpermute_rope_rows(&mut wq, cfg.n_head, cfg.head_dim())?;
+                unpermute_rope_rows(&mut wk, cfg.n_head_kv, cfg.head_dim())?;
+            }
             let attn_gate = mla.is_none() && wq.rows == 2 * cfg.n_head * cfg.head_dim();
             if mla.is_none() && !is_conv && wq.rows != cfg.n_head * cfg.head_dim() && !attn_gate {
                 return Err(io::Error::new(
@@ -1420,7 +1603,17 @@ impl MoeModel {
                     ));
                 }
             }
-            let q_norm = optional_vec("attn_q_norm.weight")?;
+            let mut q_norm = optional_vec("attn_q_norm.weight")?;
+            let mut k_norm = optional_vec("attn_k_norm.weight")?;
+            if cfg.arch == "muse-spark" {
+                // the norm vectors are permuted like the rows they scale
+                if let Some(w) = &mut q_norm {
+                    unpermute_rope_vec(w)?;
+                }
+                if let Some(w) = &mut k_norm {
+                    unpermute_rope_vec(w)?;
+                }
+            }
             if attn_gate {
                 if let Some(w) = &q_norm {
                     if w.len() != cfg.head_dim() {
@@ -1503,16 +1696,74 @@ impl MoeModel {
                 None
             } else {
                 let gate = load_qmat(&g, &p("attn_gate.weight"))?;
-                if gate.rows != cfg.n_head || gate.cols != cfg.n_embd {
+                // one scalar per head, or one weight per attention channel
+                if (gate.rows != cfg.n_head && gate.rows != cfg.n_head * cfg.head_dim())
+                    || gate.cols != cfg.n_embd
+                {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "layer {l}: attn_gate is {}x{}, expected {}x{}",
-                            gate.rows, gate.cols, cfg.n_head, cfg.n_embd
+                            "layer {l}: attn_gate is {}x{}, expected {}x{} or {}x{}",
+                            gate.rows,
+                            gate.cols,
+                            cfg.n_head,
+                            cfg.n_embd,
+                            cfg.n_head * cfg.head_dim(),
+                            cfg.n_embd
                         ),
                     ));
                 }
                 Some(gate)
+            };
+            // Muse Spark's residual gates: `x = alpha * x + beta * branch`
+            let resid = |name: &str| -> io::Result<Option<(Vec<f32>, Vec<f32>)>> {
+                let a = optional_vec(&format!("{name}_alpha.weight"))?;
+                let b = optional_vec(&format!("{name}_beta.weight"))?;
+                match (a, b) {
+                    (None, None) => Ok(None),
+                    (Some(a), Some(b)) if a.len() == cfg.n_embd && b.len() == cfg.n_embd => {
+                        Ok(Some((a, b)))
+                    }
+                    _ => Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: {name} needs alpha and beta of {} values",
+                            cfg.n_embd
+                        ),
+                    )),
+                }
+            };
+            let latent = match latent_down {
+                Some(down) => {
+                    let width = down.rows;
+                    let up = load_qmat(&g, &p("ffn_latent_up.weight"))?;
+                    if (up.rows, up.cols) != (cfg.n_embd, width) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: ffn_latent_up is {}x{}, expected {}x{}",
+                                up.rows, up.cols, cfg.n_embd, width
+                            ),
+                        ));
+                    }
+                    let norm = |n: &str| -> io::Result<Vec<f32>> {
+                        let w = load_tensor_f32(&g, &p(n))?.1;
+                        if w.len() != width {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("layer {l}: {n} has {} values, expected {width}", w.len()),
+                            ));
+                        }
+                        Ok(w)
+                    };
+                    Some(LatentMoe {
+                        down,
+                        up,
+                        pre_norm: norm("ffn_pre_exp_norm.weight")?,
+                        post_norm: norm("ffn_post_exp_norm.weight")?,
+                    })
+                }
+                None => None,
             };
             layers.push(Layer {
                 attn_norm: load_tensor_f32(&g, &p("attn_norm.weight"))?.1,
@@ -1524,7 +1775,7 @@ impl MoeModel {
                 k_bias: optional_vec("attn_k.bias")?,
                 v_bias: optional_vec("attn_v.bias")?,
                 q_norm,
-                k_norm: optional_vec("attn_k_norm.weight")?,
+                k_norm,
                 ffn_norm: load_tensor_f32(&g, &p("ffn_norm.weight"))?.1,
                 router,
                 router_bias,
@@ -1537,10 +1788,21 @@ impl MoeModel {
                 attn_gate,
                 // llama.cpp names these after the sub-layer they follow,
                 // colibri's other converters after the position in the block
-                post_attn_norm: optional_vec("attn_post_norm.weight")?
-                    .or(optional_vec("post_attention_norm.weight")?),
-                post_ffn_norm: optional_vec("ffn_post_norm.weight")?
-                    .or(optional_vec("post_ffw_norm.weight")?),
+                post_attn_norm: if cfg.arch == "muse-spark" {
+                    Some(PostNorm::Plain)
+                } else {
+                    optional_vec("attn_post_norm.weight")?
+                        .or(optional_vec("post_attention_norm.weight")?)
+                        .map(PostNorm::Weighted)
+                },
+                post_ffn_norm: match optional_vec("ffn_post_norm.weight")?
+                    .or(optional_vec("post_ffw_norm.weight")?)
+                {
+                    // Muse Spark scales the FFN output before its norm
+                    Some(w) if cfg.arch == "muse-spark" => Some(PostNorm::Scaled(w)),
+                    Some(w) => Some(PostNorm::Weighted(w)),
+                    None => None,
+                },
                 shared_gate: if g.tensor(&p("ffn_gate_inp_shexp.weight")).is_some() {
                     Some(load_qmat(&g, &p("ffn_gate_inp_shexp.weight"))?)
                 } else {
@@ -1549,6 +1811,10 @@ impl MoeModel {
                 mla,
                 shortconv,
                 head_gate,
+                attn_out_norm: cfg.arch == "muse-spark",
+                attn_resid: resid("attn_resid")?,
+                ffn_resid: resid("ffn_resid")?,
+                latent,
             });
         }
         // An MLA layer caches a shared latent plus the roped key instead of
@@ -1647,6 +1913,13 @@ impl MoeModel {
             x[b * n_embd..(b + 1) * n_embd]
                 .copy_from_slice(&self.token_embd.data[t * n_embd..(t + 1) * n_embd]);
         }
+        // Muse Spark RMS-normalizes the embedding, without a weight
+        if self.cfg.embed_norm {
+            for b in 0..batch {
+                let r = rmsnorm_plain(&x[b * n_embd..(b + 1) * n_embd], self.cfg.rms_eps);
+                x[b * n_embd..(b + 1) * n_embd].copy_from_slice(&r);
+            }
+        }
 
         let mut h = vec![0f32; batch * n_embd];
         // q holds n_head blocks of `q_head_dim` = head_dim, or twice that when
@@ -1688,16 +1961,8 @@ impl MoeModel {
                 }
                 let mut out = vec![0f32; batch * d];
                 sc.out_proj.matmul(&y, &mut out, batch);
-                post_norm(
-                    &mut out,
-                    layer.post_attn_norm.as_deref(),
-                    batch,
-                    d,
-                    self.cfg.rms_eps,
-                );
-                for i in 0..batch * d {
-                    x[i] += out[i];
-                }
+                post_norm(&mut out, layer.post_attn_norm.as_ref(), batch, d, &self.cfg);
+                add_residual(&mut x, &out, layer.attn_resid.as_ref(), d);
                 self.forward_ffn_layer(layer, &mut x, batch)?;
                 continue;
             }
@@ -1822,15 +2087,32 @@ impl MoeModel {
                     }
                 });
             }
+            // Muse Spark normalizes each head's context without a weight
+            if layer.attn_out_norm {
+                for row in attn.chunks_mut(hd) {
+                    let n = rmsnorm_plain(row, self.cfg.rms_eps);
+                    row.copy_from_slice(&n);
+                }
+            }
             // LFM3 gates each head's output by a scalar read off the layer
-            // input: one projection to n_head values, sigmoid, broadcast
+            // input (one projection to n_head values, sigmoid, broadcast);
+            // Muse Spark gates every attention channel of the output.
             if let Some(gate) = &layer.head_gate {
-                let mut g = vec![0f32; batch * n_head];
+                let mut g = vec![0f32; batch * gate.rows];
                 gate.matmul(&h, &mut g, batch);
-                for i in 0..batch * n_head {
-                    let g = sigmoid(g[i]);
-                    for v in &mut attn[i * hd..(i + 1) * hd] {
-                        *v *= g;
+                if gate.rows == n_head {
+                    for i in 0..batch * n_head {
+                        let g = sigmoid(g[i]);
+                        for v in &mut attn[i * hd..(i + 1) * hd] {
+                            *v *= g;
+                        }
+                    }
+                } else {
+                    for b in 0..batch {
+                        let row = &mut attn[b * n_embd..(b + 1) * n_embd];
+                        for (v, &g) in row.iter_mut().zip(&g[b * n_embd..(b + 1) * n_embd]) {
+                            *v *= sigmoid(g);
+                        }
                     }
                 }
             }
@@ -1838,14 +2120,12 @@ impl MoeModel {
             layer.wo.matmul(&attn, &mut attn_out, batch);
             post_norm(
                 &mut attn_out,
-                layer.post_attn_norm.as_deref(),
+                layer.post_attn_norm.as_ref(),
                 batch,
                 n_embd,
-                self.cfg.rms_eps,
+                &self.cfg,
             );
-            for i in 0..batch * n_embd {
-                x[i] += attn_out[i];
-            }
+            add_residual(&mut x, &attn_out, layer.attn_resid.as_ref(), n_embd);
 
             // --- FFN (dense or mixture of experts) ---
             self.forward_ffn_layer(layer, &mut x, batch)?;
@@ -1887,19 +2167,37 @@ impl MoeModel {
         }
         let mut ffn_out = vec![0f32; batch * n_embd];
         if let Some(router) = &layer.router {
+            // Muse Spark runs its experts on a projected latent; the router
+            // itself still reads the layer's normed input, and the experts
+            // read the latent.
+            let lat = match &layer.latent {
+                Some(l) => {
+                    let n = l.down.rows;
+                    let mut buf = vec![0f32; batch * n];
+                    l.down.matmul(&h, &mut buf, batch);
+                    for b in 0..batch {
+                        let r = rmsnorm(&buf[b * n..(b + 1) * n], &l.pre_norm, cfg.rms_eps);
+                        buf[b * n..(b + 1) * n].copy_from_slice(&r);
+                    }
+                    Some(buf)
+                }
+                None => None,
+            };
+            let inp: &[f32] = lat.as_deref().unwrap_or(&h);
+            let width = inp.len() / batch;
             // Route every position, then run each expert once over all the
             // positions that picked it: one pass over its weights instead
             // of one per token.
             let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); cfg.n_expert];
             for b in 0..batch {
-                let hb = &h[b * n_embd..(b + 1) * n_embd];
                 let mut logits = vec![0f32; cfg.n_expert];
-                router.matvec(hb, &mut logits);
+                router.matvec(&h[b * n_embd..(b + 1) * n_embd], &mut logits);
                 if cfg.router_sigmoid {
                     // sigmoid scores pick the experts, then the top-k
-                    // weights are renormalised like softmax ones
+                    // weights are renormalised like softmax ones; Muse
+                    // Spark scales the logits by its output multiplier
                     for s in &mut logits {
-                        *s = sigmoid(*s);
+                        *s = sigmoid(*s * cfg.router_scale);
                     }
                 } else {
                     softmax(&mut logits);
@@ -1935,25 +2233,39 @@ impl MoeModel {
                         if m == 0 {
                             return Ok(Vec::new());
                         }
-                        let mut xs = vec![0f32; m * n_embd];
+                        let mut xs = vec![0f32; m * width];
                         for (i, &(b, _)) in g.iter().enumerate() {
-                            xs[i * n_embd..(i + 1) * n_embd]
-                                .copy_from_slice(&h[b * n_embd..(b + 1) * n_embd]);
+                            xs[i * width..(i + 1) * width]
+                                .copy_from_slice(&inp[b * width..(b + 1) * width]);
                         }
-                        let mut ys = vec![0f32; m * n_embd];
+                        let mut ys = vec![0f32; m * width];
                         layer.experts[e].forward_batch(&xs, &mut ys, m)?;
+                        // Muse Spark normalizes every expert's output
+                        // before it joins the weighted sum
+                        if let Some(l) = &layer.latent {
+                            for r in 0..m {
+                                let y = &mut ys[r * width..(r + 1) * width];
+                                let n = rmsnorm_scaled(y, &l.post_norm, cfg.post_eps);
+                                y.copy_from_slice(&n);
+                            }
+                        }
                         Ok(ys)
                     })
                     .collect::<io::Result<Vec<_>>>()?
             };
+            let mut acc = vec![0f32; batch * width];
             for (e, g) in groups.iter().enumerate() {
                 let ys = &parts[e];
                 for (i, &(b, w)) in g.iter().enumerate() {
-                    let out = &mut ffn_out[b * n_embd..(b + 1) * n_embd];
-                    for j in 0..n_embd {
-                        out[j] += w * ys[i * n_embd + j];
+                    let out = &mut acc[b * width..(b + 1) * width];
+                    for j in 0..width {
+                        out[j] += w * ys[i * width + j];
                     }
                 }
+            }
+            match &layer.latent {
+                Some(l) => l.up.matmul(&acc, &mut ffn_out, batch),
+                None => ffn_out.copy_from_slice(&acc),
             }
             if let Some(shared) = &layer.shared {
                 let mut e_out = vec![0f32; batch * n_embd];
@@ -1979,14 +2291,12 @@ impl MoeModel {
         }
         post_norm(
             &mut ffn_out,
-            layer.post_ffn_norm.as_deref(),
+            layer.post_ffn_norm.as_ref(),
             batch,
             n_embd,
-            cfg.rms_eps,
+            cfg,
         );
-        for i in 0..batch * n_embd {
-            x[i] += ffn_out[i];
-        }
+        add_residual(x, &ffn_out, layer.ffn_resid.as_ref(), n_embd);
         Ok(())
     }
 }
@@ -2192,12 +2502,15 @@ mod tests {
             vocab_size: vocab,
             n_ctx: ctx,
             rms_eps: 1e-5,
+            post_eps: 1e-5,
             rope_theta: 10_000.0,
             norm_topk: false,
             router_sigmoid: false,
+            router_scale: 1.0,
             logit_scale: 1.0,
             logit_softcap: 0.0,
             routed_scale: 1.0,
+            embed_norm: false,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -2266,6 +2579,10 @@ mod tests {
                         mla: None,
                         shortconv: None,
                         head_gate: None,
+                        attn_out_norm: false,
+                        attn_resid: None,
+                        ffn_resid: None,
+                        latent: None,
                     })
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
@@ -4451,6 +4768,546 @@ mod tests {
         assert_eq!(model.layers[1].window, Some(fixture.window));
         assert_eq!(model.layers[2].window, None);
         assert!(model.layers[1].head_gate.is_some());
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    /// Muse Spark's residual gate: the GGUF holds `alpha` and `beta`
+    /// directly, so the reference derives them from a random parameter the
+    /// way the model does (`w / temperature`, then sigmoid and sqrt).
+    fn muse_resid(r: &mut Lcg, n: usize) -> (Vec<f32>, Vec<f32>) {
+        let temperature = 0.3;
+        let w: Vec<f32> = (0..n)
+            .map(|_| (r.next() - 0.5) * 2.0 / temperature)
+            .collect();
+        let beta: Vec<f32> = w.iter().map(|&x| sigmoid(x)).collect();
+        let alpha = w
+            .iter()
+            .zip(&beta)
+            .map(|(&x, &b)| (sigmoid(-x) * (1.0 + b)).max(1e-3).sqrt())
+            .collect();
+        (alpha, beta)
+    }
+
+    /// The stored order of Muse Spark's rotary rows: within each head,
+    /// `stored[2 * b + a] = source[a * half + b]`, which the loader inverts.
+    fn rotary_permute(src: &[f32], heads: usize, hd: usize, row: usize) -> Vec<f32> {
+        let half = hd / 2;
+        let mut out = vec![0f32; src.len()];
+        for h in 0..heads {
+            for b in 0..half {
+                for a in 0..2 {
+                    let dst = (h * hd + 2 * b + a) * row;
+                    let s = (h * hd + a * half + b) * row;
+                    out[dst..dst + row].copy_from_slice(&src[s..s + row]);
+                }
+            }
+        }
+        out
+    }
+
+    /// One layer of the Muse Spark fixture, in checkpoint order.
+    struct MuseLayer {
+        sliding: bool,
+        attn_norm: Vec<f32>,
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        wo: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        gate: Vec<f32>,
+        attn_alpha: Vec<f32>,
+        attn_beta: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        router: Vec<f32>,
+        router_bias: Vec<f32>,
+        latent_down: Vec<f32>,
+        pre_norm: Vec<f32>,
+        exp_gate: Vec<f32>,
+        exp_up: Vec<f32>,
+        exp_down: Vec<f32>,
+        post_norm: Vec<f32>,
+        latent_up: Vec<f32>,
+        post_ffw: Vec<f32>,
+        ffn_alpha: Vec<f32>,
+        ffn_beta: Vec<f32>,
+    }
+
+    struct MuseFixture {
+        n_embd: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        n_ff: usize,
+        n_expert: usize,
+        topk: usize,
+        latent: usize,
+        n_ff_shared: usize,
+        vocab: usize,
+        window: usize,
+        eps: f32,
+        post_eps: f32,
+        theta: f32,
+        logit_scale: f32,
+        softcap: f32,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<MuseLayer>,
+    }
+
+    impl MuseFixture {
+        fn new() -> Self {
+            let (e, n_head, n_kv, hd) = (8, 2, 1, 4);
+            let (n_ff, n_expert, topk, latent, vocab, window) = (4, 4, 2, 6, 6, 2);
+            let mut r = Lcg(0x5eed_1234);
+            let mut layers = Vec::new();
+            for l in 0..4 {
+                let (attn_alpha, attn_beta) = muse_resid(&mut r, e);
+                let (ffn_alpha, ffn_beta) = muse_resid(&mut r, e);
+                layers.push(MuseLayer {
+                    // layer 1 is the full-attention (NoPE) one
+                    sliding: l % 4 != 1,
+                    attn_norm: r.unit(e),
+                    wq: r.vec(n_head * hd * e, 0.8),
+                    wk: r.vec(n_kv * hd * e, 0.8),
+                    wv: r.vec(n_kv * hd * e, 0.8),
+                    wo: r.vec(e * n_head * hd, 0.8),
+                    q_norm: r.unit(hd),
+                    k_norm: r.unit(hd),
+                    gate: r.vec(n_head * hd * e, 0.8),
+                    attn_alpha,
+                    attn_beta,
+                    ffn_norm: r.unit(e),
+                    router: r.vec(n_expert * e, 0.8),
+                    router_bias: r.vec(n_expert, 0.4),
+                    latent_down: r.vec(latent * e, 0.8),
+                    pre_norm: r.unit(latent),
+                    exp_gate: r.vec(n_expert * n_ff * latent, 0.8),
+                    exp_up: r.vec(n_expert * n_ff * latent, 0.8),
+                    exp_down: r.vec(n_expert * latent * n_ff, 0.8),
+                    post_norm: r.unit(latent),
+                    latent_up: r.vec(e * latent, 0.8),
+                    post_ffw: r.unit(e),
+                    ffn_alpha,
+                    ffn_beta,
+                });
+            }
+            MuseFixture {
+                n_embd: e,
+                n_head,
+                n_kv,
+                hd,
+                n_ff,
+                n_expert,
+                topk,
+                latent,
+                n_ff_shared: 4 * e,
+                vocab,
+                window,
+                eps: 1e-5,
+                post_eps: 1e-8,
+                theta: 10_000.0,
+                logit_scale: 1.0 / (e as f32 / 16.0).sqrt(),
+                softcap: 20.0,
+                embd: r.vec(vocab * e, 1.0),
+                out_norm: r.unit(e),
+                layers,
+            }
+        }
+
+        /// The routed experts at the layer's latent width.
+        fn moe(&self, layer: &MuseLayer, h: &[f32]) -> Vec<f32> {
+            let (lat, n_ff) = (self.latent, self.n_ff);
+            let mut scores = matvec(&layer.router, h, self.n_expert);
+            for s in &mut scores {
+                *s = sigmoid(*s * self.logit_scale);
+            }
+            // the selection bias ranks the experts, it does not weight them
+            let mut order: Vec<usize> = (0..self.n_expert).collect();
+            order.sort_by(|&a, &b| {
+                (scores[b] + layer.router_bias[b]).total_cmp(&(scores[a] + layer.router_bias[a]))
+            });
+            let chosen = &order[..self.topk];
+            let wsum: f32 = chosen.iter().map(|&i| scores[i]).sum();
+            let lat_in = rmsnorm(
+                &matvec(&layer.latent_down, h, lat),
+                &layer.pre_norm,
+                self.eps,
+            );
+            let mut out = vec![0f32; lat];
+            for &i in chosen {
+                let w = scores[i] / wsum;
+                let g = matvec(
+                    &layer.exp_gate[i * n_ff * lat..(i + 1) * n_ff * lat],
+                    &lat_in,
+                    n_ff,
+                );
+                let u = matvec(
+                    &layer.exp_up[i * n_ff * lat..(i + 1) * n_ff * lat],
+                    &lat_in,
+                    n_ff,
+                );
+                let a: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                let y = matvec(
+                    &layer.exp_down[i * lat * n_ff..(i + 1) * lat * n_ff],
+                    &a,
+                    lat,
+                );
+                let y = rmsnorm_scaled(&y, &layer.post_norm, self.post_eps);
+                for (o, y) in out.iter_mut().zip(&y) {
+                    *o += w * y;
+                }
+            }
+            matvec(&layer.latent_up, &out, self.n_embd)
+        }
+
+        /// Muse Spark's text forward, written from the maths (upstream
+        /// `MuseRef` in `make_muse_tiny.py`), with a growing KV cache.
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (e, n_head, n_kv, hd) = (self.n_embd, self.n_head, self.n_kv, self.hd);
+            let rep = n_head / n_kv;
+            let eps = self.eps;
+            // the embedding is normalised without a weight
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| rmsnorm_plain(&self.embd[t as usize * e..(t as usize + 1) * e], eps))
+                .collect();
+            for layer in &self.layers {
+                let mut keys: Vec<Vec<f32>> = Vec::new();
+                let mut vals: Vec<Vec<f32>> = Vec::new();
+                for (pos, cur) in x.iter_mut().enumerate() {
+                    let h = rmsnorm(cur, &layer.attn_norm, eps);
+                    let mut q = matvec(&layer.wq, &h, n_head * hd);
+                    let mut kb = matvec(&layer.wk, &h, n_kv * hd);
+                    let vb = matvec(&layer.wv, &h, n_kv * hd);
+                    for hh in 0..n_head {
+                        let s = hh * hd;
+                        let n = head_rmsnorm(&q[s..s + hd], &layer.q_norm, eps);
+                        q[s..s + hd].copy_from_slice(&n);
+                    }
+                    for hh in 0..n_kv {
+                        let s = hh * hd;
+                        let n = head_rmsnorm(&kb[s..s + hd], &layer.k_norm, eps);
+                        kb[s..s + hd].copy_from_slice(&n);
+                    }
+                    // a full-attention layer is NoPE: no rotation at all
+                    if layer.sliding {
+                        for hh in 0..n_head {
+                            lfm3_rope(&mut q[hh * hd..(hh + 1) * hd], pos, self.theta, hd / 2);
+                        }
+                        for hh in 0..n_kv {
+                            lfm3_rope(&mut kb[hh * hd..(hh + 1) * hd], pos, self.theta, hd / 2);
+                        }
+                    }
+                    keys.push(kb);
+                    vals.push(vb);
+                    let lo = if layer.sliding {
+                        (pos + 1).saturating_sub(self.window)
+                    } else {
+                        0
+                    };
+                    let gate = matvec(&layer.gate, &h, n_head * hd);
+                    let mut attn = vec![0f32; n_head * hd];
+                    for hh in 0..n_head {
+                        let kvh = hh / rep;
+                        let mut scores: Vec<f32> = (lo..=pos)
+                            .map(|t| {
+                                dot(
+                                    &q[hh * hd..(hh + 1) * hd],
+                                    &keys[t][kvh * hd..(kvh + 1) * hd],
+                                ) / (hd as f32).sqrt()
+                            })
+                            .collect();
+                        softmax(&mut scores);
+                        for (i, t) in (lo..=pos).enumerate() {
+                            for j in 0..hd {
+                                attn[hh * hd + j] += scores[i] * vals[t][kvh * hd + j];
+                            }
+                        }
+                    }
+                    // the per-head output norm has no weight
+                    for hh in 0..n_head {
+                        let s = hh * hd;
+                        let n = rmsnorm_plain(&attn[s..s + hd], eps);
+                        attn[s..s + hd].copy_from_slice(&n);
+                    }
+                    for (v, g) in attn.iter_mut().zip(&gate) {
+                        *v *= sigmoid(*g);
+                    }
+                    let a = matvec(&layer.wo, &attn, e);
+                    // the branch norm has no weight either, at `post_eps`
+                    let a = rmsnorm_plain(&a, self.post_eps);
+                    for (i, (xi, ai)) in cur.iter_mut().zip(&a).enumerate() {
+                        *xi = layer.attn_alpha[i] * *xi + layer.attn_beta[i] * ai;
+                    }
+                    let f = rmsnorm(cur, &layer.ffn_norm, eps);
+                    let f = self.moe(layer, &f);
+                    let f = rmsnorm_scaled(&f, &layer.post_ffw, self.post_eps);
+                    for (i, (xi, fi)) in cur.iter_mut().zip(&f).enumerate() {
+                        *xi = layer.ffn_alpha[i] * *xi + layer.ffn_beta[i] * fi;
+                    }
+                }
+            }
+            let h = rmsnorm(x.last().unwrap(), &self.out_norm, eps);
+            let mut logits = matvec(&self.embd, &h, self.vocab);
+            for l in &mut logits {
+                *l *= self.logit_scale;
+                *l = self.softcap * (*l / self.softcap).tanh();
+            }
+            logits
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            let (e, n_head, n_kv, hd) = (self.n_embd, self.n_head, self.n_kv, self.hd);
+            let (n_ff, n_expert, latent, vocab) =
+                (self.n_ff, self.n_expert, self.latent, self.vocab);
+            let meta: Vec<(&str, MetaValue)> = vec![
+                (
+                    "general.architecture",
+                    MetaValue::String("muse-spark".into()),
+                ),
+                (
+                    "muse-spark.block_count",
+                    MetaValue::U32(self.layers.len() as u32),
+                ),
+                ("muse-spark.context_length", MetaValue::U32(16)),
+                ("muse-spark.embedding_length", MetaValue::U32(e as u32)),
+                (
+                    "muse-spark.feed_forward_length",
+                    MetaValue::U32(self.n_ff_shared as u32),
+                ),
+                (
+                    "muse-spark.expert_feed_forward_length",
+                    MetaValue::U32(n_ff as u32),
+                ),
+                (
+                    "muse-spark.attention.head_count",
+                    MetaValue::U32(n_head as u32),
+                ),
+                (
+                    "muse-spark.attention.head_count_kv",
+                    MetaValue::U32(n_kv as u32),
+                ),
+                ("muse-spark.attention.key_length", MetaValue::U32(hd as u32)),
+                (
+                    "muse-spark.attention.value_length",
+                    MetaValue::U32(hd as u32),
+                ),
+                (
+                    "muse-spark.attention.sliding_window",
+                    MetaValue::U32(self.window as u32),
+                ),
+                (
+                    "muse-spark.attention.sliding_window_pattern",
+                    MetaValue::Array(
+                        self.layers
+                            .iter()
+                            .map(|l| MetaValue::Bool(l.sliding))
+                            .collect(),
+                    ),
+                ),
+                ("muse-spark.expert_count", MetaValue::U32(n_expert as u32)),
+                (
+                    "muse-spark.expert_used_count",
+                    MetaValue::U32(self.topk as u32),
+                ),
+                ("muse-spark.moe_latent_size", MetaValue::U32(latent as u32)),
+                ("muse-spark.expert_gating_func", MetaValue::U32(2)),
+                ("muse-spark.rope.freq_base", MetaValue::F32(self.theta)),
+                ("muse-spark.rope.freq_base_swa", MetaValue::F32(self.theta)),
+                (
+                    "muse-spark.attention.layer_norm_rms_epsilon",
+                    MetaValue::F32(self.eps),
+                ),
+                (
+                    "muse-spark.post_norm_epsilon",
+                    MetaValue::F32(self.post_eps),
+                ),
+                ("muse-spark.logit_scale", MetaValue::F32(self.logit_scale)),
+                (
+                    "muse-spark.final_logit_softcapping",
+                    MetaValue::F32(self.softcap),
+                ),
+                ("muse-spark.expert_weights_scale", MetaValue::F32(1.0)),
+                ("muse-spark.expert_weights_norm", MetaValue::Bool(true)),
+                ("tokenizer.ggml.model", MetaValue::String("gpt2".into())),
+                ("tokenizer.ggml.pre", MetaValue::String("gpt-4o".into())),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(std::string::String, Vec<u64>, Vec<f32>)> = Vec::new();
+            let mut push = |name: std::string::String, dims: Vec<u64>, data: &[f32]| {
+                owned.push((name, dims, data.to_vec()));
+            };
+            push(
+                "token_embd.weight".into(),
+                vec![e as u64, vocab as u64],
+                &self.embd,
+            );
+            push("output_norm.weight".into(), vec![e as u64], &self.out_norm);
+            push(
+                "output.weight".into(),
+                vec![e as u64, vocab as u64],
+                &self.embd,
+            );
+            for (l, layer) in self.layers.iter().enumerate() {
+                let p = |n: &str| format!("blk.{l}.{n}");
+                push(p("attn_norm.weight"), vec![e as u64], &layer.attn_norm);
+                // the rotary rows and the norms that scale them go in the
+                // permuted order the loader inverts
+                push(
+                    p("attn_q.weight"),
+                    vec![e as u64, (n_head * hd) as u64],
+                    &rotary_permute(&layer.wq, n_head, hd, e),
+                );
+                push(
+                    p("attn_k.weight"),
+                    vec![e as u64, (n_kv * hd) as u64],
+                    &rotary_permute(&layer.wk, n_kv, hd, e),
+                );
+                push(
+                    p("attn_v.weight"),
+                    vec![e as u64, (n_kv * hd) as u64],
+                    &layer.wv,
+                );
+                push(
+                    p("attn_output.weight"),
+                    vec![(n_head * hd) as u64, e as u64],
+                    &layer.wo,
+                );
+                push(
+                    p("attn_q_norm.weight"),
+                    vec![hd as u64],
+                    &rotary_permute(&layer.q_norm, 1, hd, 1),
+                );
+                push(
+                    p("attn_k_norm.weight"),
+                    vec![hd as u64],
+                    &rotary_permute(&layer.k_norm, 1, hd, 1),
+                );
+                push(
+                    p("attn_gate.weight"),
+                    vec![e as u64, (n_head * hd) as u64],
+                    &layer.gate,
+                );
+                push(
+                    p("attn_resid_alpha.weight"),
+                    vec![e as u64],
+                    &layer.attn_alpha,
+                );
+                push(
+                    p("attn_resid_beta.weight"),
+                    vec![e as u64],
+                    &layer.attn_beta,
+                );
+                push(p("ffn_norm.weight"), vec![e as u64], &layer.ffn_norm);
+                push(
+                    p("ffn_gate_inp.weight"),
+                    vec![e as u64, n_expert as u64],
+                    &layer.router,
+                );
+                push(
+                    p("exp_probs_b.bias"),
+                    vec![n_expert as u64],
+                    &layer.router_bias,
+                );
+                push(
+                    p("ffn_latent_down.weight"),
+                    vec![e as u64, latent as u64],
+                    &layer.latent_down,
+                );
+                push(
+                    p("ffn_pre_exp_norm.weight"),
+                    vec![latent as u64],
+                    &layer.pre_norm,
+                );
+                push(
+                    p("ffn_gate_exps.weight"),
+                    vec![latent as u64, n_ff as u64, n_expert as u64],
+                    &layer.exp_gate,
+                );
+                push(
+                    p("ffn_up_exps.weight"),
+                    vec![latent as u64, n_ff as u64, n_expert as u64],
+                    &layer.exp_up,
+                );
+                push(
+                    p("ffn_down_exps.weight"),
+                    vec![n_ff as u64, latent as u64, n_expert as u64],
+                    &layer.exp_down,
+                );
+                push(
+                    p("ffn_post_exp_norm.weight"),
+                    vec![latent as u64],
+                    &layer.post_norm,
+                );
+                push(
+                    p("ffn_latent_up.weight"),
+                    vec![latent as u64, e as u64],
+                    &layer.latent_up,
+                );
+                push(p("post_ffw_norm.weight"), vec![e as u64], &layer.post_ffw);
+                push(
+                    p("ffn_resid_alpha.weight"),
+                    vec![e as u64],
+                    &layer.ffn_alpha,
+                );
+                push(p("ffn_resid_beta.weight"), vec![e as u64], &layer.ffn_beta);
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn muse_gguf_matches_a_reference_forward() {
+        let fixture = MuseFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-muse-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+
+        assert_eq!(model.cfg.arch, "muse-spark");
+        assert_eq!(model.cfg.n_expert_used, fixture.topk);
+        assert_eq!(MoeConfig::rope_layout("muse-spark"), RopeLayout::HalfSplit);
+        // a sliding layer rotates in a window, the full-attention one is NoPE
+        assert!(model.layers[0].rope.is_some());
+        assert_eq!(model.layers[0].window, Some(fixture.window));
+        assert!(model.layers[1].rope.is_none());
+        assert_eq!(model.layers[1].window, None);
+        assert!(model.layers[0].attn_out_norm);
+        // the router reads the normed input, the experts the latent
+        assert_eq!(
+            model.layers[0].router.as_ref().unwrap().cols,
+            fixture.n_embd
+        );
+        let latent = model.layers[0].latent.as_ref().unwrap();
+        assert_eq!(latent.down.rows, fixture.latent);
+        assert_eq!(latent.up.cols, fixture.latent);
+        assert_eq!(latent.pre_norm.len(), fixture.latent);
+        assert_eq!(latent.post_norm.len(), fixture.latent);
 
         let want = fixture.forward(&[5, 1, 4]);
         assert_eq!(logits.len(), want.len());
