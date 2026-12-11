@@ -1,0 +1,9 @@
+# Rust build output
+target/
+
+# Model weights (multi-GB GGUF files, downloaded separately)
+models/
+*.gguf
+
+# Upstream C reference checkout used while porting
+colibri-src/

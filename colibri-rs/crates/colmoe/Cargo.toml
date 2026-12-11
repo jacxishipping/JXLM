@@ -1,0 +1,17 @@
+[package]
+name = "colmoe"
+description = "Rust port of colibri's OLMoE engine: GGUF loading, dense MoE inference and sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "colmoe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "colmoe"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1.12.0"

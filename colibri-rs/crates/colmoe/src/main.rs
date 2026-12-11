@@ -1,0 +1,226 @@
+//! `colmoe`: load an OLMoE GGUF and generate text with it.
+
+use colmoe::gguf::{GgufFile, MetaValue};
+use colmoe::model::MoeModel;
+use colmoe::sample::{sample, Rng, SampleParams};
+use colmoe::tokenizer::{BpeConfig, Tokenizer};
+use std::io::{self, Write};
+use std::time::Instant;
+
+const USAGE: &str = "\
+colmoe - MoE inference engine
+
+usage: colmoe <model.gguf> [options]
+
+options:
+  -p, --prompt <TEXT>     prompt to continue (default: empty)
+      --temp <F>         sampling temperature, 0 = greedy (default 0.8)
+      --top-k <N>        keep the N best tokens, 0 = all (default 40)
+      --top-p <F>        nucleus sampling threshold (default 0.9)
+  -n, --max-tokens <N>   tokens to generate (default 256)
+      --seed <N>         sampling seed (default 0x5eed)
+      --info             print the GGUF's metadata and tensors, then exit
+  -h, --help             show this help";
+
+struct Args {
+    model: String,
+    prompt: String,
+    params: SampleParams,
+    max_tokens: usize,
+    seed: u64,
+    info: bool,
+}
+
+impl Args {
+    fn parse() -> Result<Option<Self>, String> {
+        let mut a = Self {
+            model: String::new(),
+            prompt: String::new(),
+            params: SampleParams::default(),
+            max_tokens: 256,
+            seed: 0x5eed,
+            info: false,
+        };
+        let mut it = std::env::args().skip(1);
+        while let Some(arg) = it.next() {
+            macro_rules! value {
+                () => {
+                    it.next()
+                        .ok_or_else(|| format!("{arg} needs a value"))?
+                };
+            }
+            match arg.as_str() {
+                "-m" | "--model" => a.model = value!(),
+                "-p" | "--prompt" => a.prompt = value!(),
+                "--temp" | "--temperature" => {
+                    a.params.temperature =
+                        value!().parse().map_err(|e| format!("--temp: {e}"))?
+                }
+                "--top-k" => a.params.top_k = value!().parse().map_err(|e| format!("--top-k: {e}"))?,
+                "--top-p" => a.params.top_p = value!().parse().map_err(|e| format!("--top-p: {e}"))?,
+                "-n" | "--max-tokens" => {
+                    a.max_tokens = value!().parse().map_err(|e| format!("--max-tokens: {e}"))?
+                }
+                "--seed" => a.seed = value!().parse().map_err(|e| format!("--seed: {e}"))?,
+                "--info" => a.info = true,
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    return Ok(None);
+                }
+                s if s.starts_with('-') => return Err(format!("unknown option {s}\n\n{USAGE}")),
+                s if a.model.is_empty() => a.model = s.to_string(),
+                s => return Err(format!("unexpected argument {s}")),
+            }
+        }
+        if a.model.is_empty() {
+            return Err(format!("no model given\n\n{USAGE}"));
+        }
+        Ok(Some(a))
+    }
+}
+
+/// Build the BPE tokenizer from a GGUF's `tokenizer.ggml.*` metadata.
+fn load_tokenizer(g: &GgufFile) -> io::Result<Tokenizer> {
+    let invalid = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+    let tokens: Vec<Vec<u8>> = g
+        .get_meta("tokenizer.ggml.tokens")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| invalid("missing tokenizer.ggml.tokens"))?
+        .iter()
+        .map(|v| v.as_str().unwrap_or("").as_bytes().to_vec())
+        .collect();
+    let merges: Vec<(Vec<u8>, Vec<u8>)> = g
+        .get_meta("tokenizer.ggml.merges")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m.as_str())
+                // GGUF stores each merge as "left right"; byte-level pieces
+                // never contain a literal space, so the first one separates.
+                .filter_map(|s| s.find(' ').map(|p| (s[..p].as_bytes().to_vec(), s[p + 1..].as_bytes().to_vec())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut specials = Vec::new();
+    if let Some(types) = g
+        .get_meta("tokenizer.ggml.token_type")
+        .and_then(|v| v.as_array())
+    {
+        for (i, t) in types.iter().enumerate() {
+            // 3 = CONTROL, 4 = USER_DEFINED
+            if matches!(t.as_u64(), Some(3) | Some(4)) {
+                if let Some(tok) = tokens.get(i) {
+                    specials.push((String::from_utf8_lossy(tok).into_owned(), i as u32));
+                }
+            }
+        }
+    }
+    let mut tok = Tokenizer::new(&tokens, &merges, &specials, BpeConfig::default());
+    let id = |k: &str| g.get_meta(k).and_then(|v| v.as_u64()).map(|v| v as u32);
+    tok.bos = id("tokenizer.ggml.bos_token_id");
+    tok.eos = id("tokenizer.ggml.eos_token_id");
+    tok.padding = id("tokenizer.ggml.padding_token_id");
+    tok.add_bos = matches!(
+        g.get_meta("tokenizer.ggml.add_bos_token"),
+        Some(MetaValue::Bool(true))
+    );
+    Ok(tok)
+}
+
+fn print_info(g: &GgufFile) {
+    let mut keys: Vec<&String> = g.metadata.keys().collect();
+    keys.sort();
+    for k in keys {
+        let shown = match &g.metadata[k] {
+            // Vocabulary-sized arrays are noise; show their size instead.
+            MetaValue::Array(a) if a.len() > 8 => format!("array of {} values", a.len()),
+            v => format!("{v:?}"),
+        };
+        println!("{k} = {shown}");
+    }
+    println!("\n{} tensors", g.tensors.len());
+    for t in &g.tensors {
+        println!("  {:<36} {:?} {:?} {} B", t.name, t.ggml_type, t.dims, t.nbytes());
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(args) = Args::parse().map_err(io::Error::other)? else {
+        return Ok(());
+    };
+
+    let g = GgufFile::open(&args.model)?;
+    if args.info {
+        print_info(&g);
+        return Ok(());
+    }
+    let tok = load_tokenizer(&g)?;
+    drop(g);
+
+    eprintln!("loading {} ...", args.model);
+    let t0 = Instant::now();
+    let mut model = MoeModel::load(&args.model)?;
+    let c = &model.cfg;
+    eprintln!(
+        "loaded in {:.1}s: {} layers, {} heads ({} kv), {} experts ({} per token), \
+         embd {}, ctx {}",
+        t0.elapsed().as_secs_f32(),
+        c.n_layer,
+        c.n_head,
+        c.n_head_kv,
+        c.n_expert,
+        c.n_expert_used,
+        c.n_embd,
+        c.n_ctx
+    );
+
+    let mut ids = tok.encode(&args.prompt);
+    if ids.is_empty() {
+        if let Some(s) = tok.bos.or(tok.eos) {
+            ids.push(s);
+        }
+    }
+    let mut logits = Vec::new();
+    for &id in &ids {
+        logits = model.forward(id);
+    }
+
+    let mut rng = Rng::new(args.seed);
+    let mut out = Vec::new();
+    let mut printed = 0usize;
+    let mut generated = 0usize;
+    let t1 = Instant::now();
+    for _ in 0..args.max_tokens {
+        let next = sample(&logits, &args.params, &mut rng);
+        out.push(next);
+        generated += 1;
+        // Hold back tokens that only complete a multi-byte character.
+        let bytes = tok.decode_bytes(&out);
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            if s.len() > printed {
+                print!("{}", &s[printed..]);
+                io::stdout().flush()?;
+                printed = s.len();
+            }
+        }
+        if Some(next) == tok.eos {
+            break;
+        }
+        logits = model.forward(next);
+    }
+    println!();
+
+    let dt = t1.elapsed().as_secs_f32();
+    eprintln!(
+        "{generated} tokens in {dt:.2}s ({:.1} tok/s)",
+        generated as f32 / dt.max(1e-6)
+    );
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
