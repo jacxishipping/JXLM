@@ -77,6 +77,18 @@ pub struct MoeConfig {
     /// every `full_attention_interval`-th Qwen3.5/3.6 layer is full attention
     /// (`full_attention_interval`, default 4)
     pub full_attention_interval: usize,
+    /// Kimi-K3 KDA heads and per-head width (`linear_attn.head_count`,
+    /// `linear_attn.head_dim`)
+    pub kda_heads: usize,
+    pub kda_hd: usize,
+    /// KDA depthwise convolution taps (`linear_attn.conv_kernel`)
+    pub kda_conv_k: usize,
+    /// lower bound of the KDA decay gate (`linear_attn.gate_lower_bound`)
+    pub gate_lb: f32,
+    /// layers per Kimi-K3 AttnRes block (`attn_res_block_size`)
+    pub res_bs: usize,
+    /// SiTU-GLU bounds `(beta, linear_beta)` of the Kimi-K3 experts
+    pub situ: Option<(f32, f32)>,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -87,6 +99,7 @@ pub struct MoeConfig {
 const SUPPORTED_ARCHS: &[&str] = &[
     "glm-dsa",
     "flint",
+    "kimi-k3",
     "lfm3",
     "mistral-large4",
     "muse-spark",
@@ -103,7 +116,6 @@ const SUPPORTED_ARCHS: &[&str] = &[
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
-        "kimi-k3" => "Kimi delta attention",
         "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
         "mimo2" => "its attention variant",
         "qwen4exp" | "qwen4moe" => "hybrid linear attention, PLE and MTP heads",
@@ -132,7 +144,9 @@ impl MoeConfig {
             // head only, which is the HF layout; Muse Spark stores
             // llama.cpp-permuted rotary rows, which the loader un-permutes.
             // Qwen3.5/3.6 (qwen35.c rope_head_partial) also rotates (j, j + d/2)
-            "olmoe" | "lfm3" | "muse-spark" | "qwen35" | "qwen35moe" => RopeLayout::HalfSplit,
+            "olmoe" | "lfm3" | "muse-spark" | "qwen35" | "qwen35moe" | "kimi-k3" => {
+                RopeLayout::HalfSplit
+            }
             _ => RopeLayout::Interleaved,
         }
     }
@@ -179,6 +193,8 @@ impl MoeConfig {
             .unwrap_or(1.0);
         let muse = arch == "muse-spark";
         let qwen35 = arch == "qwen35" || arch == "qwen35moe";
+        // Kimi-K3's router is always a sigmoid top-k with renormalised weights
+        let kimi = arch == "kimi-k3";
         // DeltaNet widths, only present in the Qwen3.5/3.6 hybrid files
         let dn_v_heads = get_u(&p("ssm.time_step_rank")).unwrap_or(0);
         let dn_inner = get_u(&p("ssm.inner_size")).unwrap_or(0);
@@ -219,15 +235,16 @@ impl MoeConfig {
                 .get_meta(&p("rope.freq_base"))
                 .and_then(|v| v.as_f32())
                 .unwrap_or(10_000.0),
-            norm_topk: matches!(
-                g.get_meta(&p("expert_weights_norm"))
-                    .or_else(|| g.get_meta("norm_topk_prob")),
-                Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1))
-            ),
-            router_sigmoid: g
-                .get_meta(&p("expert_gating_func"))
-                .and_then(|v| v.as_u64())
-                .is_some_and(|v| v == 2),
+            norm_topk: kimi
+                || matches!(
+                    g.get_meta(&p("expert_weights_norm"))
+                        .or_else(|| g.get_meta("norm_topk_prob")),
+                    Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1))
+                ),
+            router_sigmoid: kimi
+                || g.get_meta(&p("expert_gating_func"))
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|v| v == 2),
             logit_scale,
             logit_softcap: g
                 .get_meta(&p("final_logit_softcapping"))
@@ -250,6 +267,21 @@ impl MoeConfig {
                 get_u(&p("full_attention_interval")).unwrap_or(4)
             } else {
                 0
+            },
+            kda_heads: get_u(&p("linear_attn.head_count")).unwrap_or(0),
+            kda_hd: get_u(&p("linear_attn.head_dim")).unwrap_or(0),
+            kda_conv_k: get_u(&p("linear_attn.conv_kernel")).unwrap_or(0),
+            gate_lb: g
+                .get_meta(&p("linear_attn.gate_lower_bound"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(-5.0),
+            res_bs: get_u(&p("attn_res_block_size")).unwrap_or(0),
+            situ: match (
+                g.get_meta(&p("activation_situ_beta")),
+                g.get_meta(&p("activation_situ_linear_beta")),
+            ) {
+                (Some(a), Some(b)) => Some((a.as_f32().unwrap_or(4.0), b.as_f32().unwrap_or(4.0))),
+                _ => None,
             },
         })
     }
@@ -587,6 +619,12 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// SiTU-GLU activation of Kimi-K3's experts: a bounded SiLU gate times a
+/// bounded linear branch, `b1*tanh(g/b1)*sigmoid(g) * b2*tanh(u/b2)`.
+pub fn situ_gate(g: f32, u: f32, b1: f32, b2: f32) -> f32 {
+    b1 * (g / b1).tanh() * sigmoid(g) * b2 * (u / b2).tanh()
+}
+
 /// How rope pairs up the dimensions inside a head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RopeLayout {
@@ -756,14 +794,35 @@ impl Ffn {
 
     /// Batched forward: X is [batch, n_embd], OUT is [batch, n_embd].
     pub fn forward_batch(&self, xs: &[f32], out: &mut [f32], batch: usize) -> io::Result<()> {
+        self.forward_batch_act(xs, out, batch, None)
+    }
+
+    /// Like `forward_batch`, with SiTU-GLU `(beta, linear_beta)` instead of
+    /// SwiGLU when `situ` is set (Kimi-K3).
+    pub fn forward_batch_act(
+        &self,
+        xs: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        situ: Option<(f32, f32)>,
+    ) -> io::Result<()> {
         let n_ff = self.gate.rows();
         let n_embd = self.down.rows();
         let mut g = vec![0f32; batch * n_ff];
         let mut u = vec![0f32; batch * n_ff];
         self.gate.with(|m| m.matmul(xs, &mut g, batch))?;
         self.up.with(|m| m.matmul(xs, &mut u, batch))?;
-        for i in 0..batch * n_ff {
-            g[i] = silu(g[i]) * u[i];
+        match situ {
+            Some((b1, b2)) => {
+                for i in 0..batch * n_ff {
+                    g[i] = situ_gate(g[i], u[i], b1, b2);
+                }
+            }
+            None => {
+                for i in 0..batch * n_ff {
+                    g[i] = silu(g[i]) * u[i];
+                }
+            }
         }
         self.down.with(|m| m.matmul(&g, out, batch))?;
         debug_assert_eq!(out.len(), batch * n_embd);
@@ -806,6 +865,9 @@ pub struct Mla {
     /// layer whose latent and roped key this one reads instead of computing
     /// its own (mistral-large4's shared KV)
     pub kv_source: Option<usize>,
+    /// per-channel output gate over the expanded context `[n_head * v_head,
+    /// n_embd]` (Kimi-K3)
+    pub gate: Option<QMat>,
     /// rope over `qk_rope`, applied to the tail of each query head and to the
     /// whole shared key; `None` on a NoPE layer
     pub rope: Option<Rope>,
@@ -846,6 +908,34 @@ pub struct DeltaNet {
     pub norm: Vec<f32>,
     /// [n_embd, v_heads*v_dim]
     pub out: QMat,
+}
+
+/// Kimi-K3's KDA (Kimi delta attention), a gated delta-rule linear attention
+/// with a per-channel decay and a short convolution on q, k and v.
+pub struct Kda {
+    /// [n_heads*head_dim, n_embd] query, key, value and output gate
+    pub q: QMat,
+    pub k: QMat,
+    pub v: QMat,
+    pub g: QMat,
+    /// [n_embd, n_heads*head_dim]
+    pub o: QMat,
+    /// [n_heads*head_dim, conv_k] depthwise convolution taps of q, k and v
+    pub conv_q: Vec<f32>,
+    pub conv_k: Vec<f32>,
+    pub conv_v: Vec<f32>,
+    /// [head_dim, n_embd] decay down-projection (`f_a`)
+    pub f_a: QMat,
+    /// [n_heads*head_dim, head_dim] decay up-projection (`f_b`)
+    pub f_b: QMat,
+    /// [n_heads, n_embd] delta scale, before the sigmoid
+    pub beta: QMat,
+    /// [n_heads*head_dim] softplus offset of the decay
+    pub dt: Vec<f32>,
+    /// [n_heads] decay magnitude, positive (`A = -ssm_a = exp(A_log)`)
+    pub a: Vec<f32>,
+    /// [head_dim] weight of the gated RMSNorm on each head's readout
+    pub norm: Vec<f32>,
 }
 
 pub struct Layer {
@@ -898,6 +988,13 @@ pub struct Layer {
     pub shortconv: Option<ShortConv>,
     /// DeltaNet recurrence instead of attention (Qwen3.5/3.6)
     pub deltanet: Option<DeltaNet>,
+    /// KDA recurrence instead of attention (Kimi-K3)
+    pub kda: Option<Kda>,
+    /// AttnRes score vector of the attention block (Kimi-K3): the layer input
+    /// is a softmax mix of the finished block prefixes and the running sum
+    pub attn_sw: Option<Vec<f32>>,
+    /// AttnRes score vector of the FFN block (Kimi-K3)
+    pub mlp_sw: Option<Vec<f32>>,
     /// sigmoid gate of the attention output: [n_head, n_embd], one scalar
     /// per head broadcast over its width (LFM3), or
     /// [n_head * head_dim, n_embd], elementwise over the concatenated heads
@@ -915,19 +1012,22 @@ pub struct Layer {
     pub latent: Option<LatentMoe>,
 }
 
-/// Muse Spark's latent mixture of experts: the experts read a projection of
-/// the layer input rather than the input itself, and their outputs are
-/// projected back up.
+/// Latent mixture of experts: the experts read a projection of the layer
+/// input rather than the input itself, and their outputs are projected back
+/// up (Muse Spark, Kimi-K3).
 pub struct LatentMoe {
     /// [latent, n_embd]
     pub down: QMat,
     /// [n_embd, latent]
     pub up: QMat,
-    /// norm in front of the experts, applied with `rms_eps`
-    pub pre_norm: Vec<f32>,
+    /// norm in front of the experts, applied with `rms_eps` (Muse Spark)
+    pub pre_norm: Option<Vec<f32>>,
     /// norm of every expert's output, scaled first and applied with
-    /// `post_eps`
-    pub post_norm: Vec<f32>,
+    /// `post_eps` (Muse Spark; absent in Kimi-K3)
+    pub post_norm: Option<Vec<f32>>,
+    /// norm of the summed expert output, before the up-projection
+    /// (Kimi-K3's `routed_expert_norm`)
+    pub sum_norm: Option<Vec<f32>>,
 }
 
 pub struct MoeModel {
@@ -941,11 +1041,15 @@ pub struct MoeModel {
     /// number of positions already in the cache
     pub pos: usize,
     /// short-convolution state per layer: [n_embd, k - 1] ring per channel,
-    /// oldest first, empty on layers without one
+    /// oldest first, empty on layers without one; for Kimi-K3's KDA the three
+    /// [n_heads*head_dim, conv_k - 1] rings of q, k and v back to back
     pub conv: Vec<Vec<f32>>,
     /// DeltaNet state per layer: [v_heads * k_dim * v_dim], the `[k_dim,
-    /// v_dim]` matrix of every value head, empty on other layers
+    /// v_dim]` matrix of every value head, or [n_heads * head_dim *
+    /// head_dim] for Kimi-K3's KDA, empty on other layers
     pub dn_rec: Vec<Vec<f32>>,
+    /// AttnRes score vector of the output block (Kimi-K3)
+    pub out_sw: Option<Vec<f32>>,
     /// expert streaming store, when expert weights are not resident
     pub store: Option<Arc<ExpertStore>>,
 }
@@ -1389,6 +1493,9 @@ impl MoeModel {
             // Qwen3.5/3.6 alternates full attention with Gated DeltaNet
             // layers, which store their query, key and value fused.
             let is_deltanet = g.tensor(&p("attn_qkv.weight")).is_some();
+            // Kimi-K3's KDA layers convolve their query, key and value.
+            let is_kda = g.tensor(&p("attn_q_conv1d.weight")).is_some()
+                || g.tensor(&p("ssm_conv1d_q.weight")).is_some();
             // Per-layer attention variants.
             let sliding_layer = sliding
                 .as_ref()
@@ -1425,8 +1532,8 @@ impl MoeModel {
                 cfg.rope_theta
             };
             let learned = !sliding_layer || theta_swa.is_none();
-            let rope =
-                (!is_conv && rotary && rope_dim >= 2).then(|| make_rope(rope_dim, theta, learned));
+            let rope = (!is_conv && !is_kda && rotary && rope_dim >= 2)
+                .then(|| make_rope(rope_dim, theta, learned));
             // MLA stores one shared KV latent instead of per-head k/v, so it
             // replaces the whole plain attention block. A layer that reads
             // another layer's latent has no kv_a of its own but is still MLA.
@@ -1507,7 +1614,40 @@ impl MoeModel {
                 // The absorbed attention reads single rows of k_b/v_b and
                 // columns of v_b, so those two are held dequantized.
                 let q_b = load_qmat(&g, &p("attn_q_b.weight"))?;
-                let k_b = load_mat(&g, &p("attn_k_b.weight"))?;
+                // Kimi-K3 stores k_b as [head][kv_lora][nope], while the
+                // absorbed query reads [head][nope][kv_lora] rows: transpose.
+                let kimi = cfg.arch == "kimi-k3";
+                let k_b = if kimi {
+                    let raw = load_mat(&g, &p("attn_k_b.weight"))?;
+                    if (raw.rows, raw.cols) != (cfg.n_head * kv_lora, qk_nope) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: attn_k_b is {}x{}, expected {}x{}",
+                                raw.rows,
+                                raw.cols,
+                                cfg.n_head * kv_lora,
+                                qk_nope
+                            ),
+                        ));
+                    }
+                    let mut data = vec![0f32; raw.rows * raw.cols];
+                    for hh in 0..cfg.n_head {
+                        for r in 0..kv_lora {
+                            for d in 0..qk_nope {
+                                data[(hh * qk_nope + d) * kv_lora + r] =
+                                    raw.data[(hh * kv_lora + r) * qk_nope + d];
+                            }
+                        }
+                    }
+                    Mat {
+                        rows: cfg.n_head * qk_nope,
+                        cols: kv_lora,
+                        data,
+                    }
+                } else {
+                    load_mat(&g, &p("attn_k_b.weight"))?
+                };
                 let v_b = load_mat(&g, &p("attn_v_b.weight"))?;
                 let o = load_qmat(&g, &p("attn_output.weight"))?;
                 let expect = |what: &str, rows: usize, cols: usize, got: (usize, usize)| {
@@ -1575,6 +1715,20 @@ impl MoeModel {
                         ))
                     }
                 };
+                // Kimi-K3's MLA rotates nothing: its roped key half is
+                // copied unrotated into the cache.
+                let gate = if g.tensor(&p("attn_gate.weight")).is_some() {
+                    let gate = load_qmat(&g, &p("attn_gate.weight"))?;
+                    expect(
+                        "attn_gate",
+                        cfg.n_head * v_head,
+                        cfg.n_embd,
+                        (gate.rows, gate.cols),
+                    )?;
+                    Some(gate)
+                } else {
+                    None
+                };
                 Some(Mla {
                     q_a,
                     q_a_norm: optional_vec("attn_q_a_norm.weight")?,
@@ -1584,13 +1738,15 @@ impl MoeModel {
                     k_b: k_b.data,
                     v_b: v_b.data,
                     o,
+                    gate,
                     qk_nope,
                     qk_rope,
                     kv_lora,
                     v_head,
                     ssmax,
                     kv_source: kv_src,
-                    rope: (qk_rope >= 2).then(|| make_rope(qk_rope, cfg.rope_theta, learned)),
+                    rope: (qk_rope >= 2 && !kimi)
+                        .then(|| make_rope(qk_rope, cfg.rope_theta, learned)),
                 })
             } else {
                 None
@@ -1640,14 +1796,15 @@ impl MoeModel {
                 unpermute_rope_rows(&mut wq, cfg.n_head, cfg.head_dim())?;
                 unpermute_rope_rows(&mut wk, cfg.n_head_kv, cfg.head_dim())?;
             }
-            let attn_gate =
-                mla.is_none() && !is_deltanet && wq.rows == 2 * cfg.n_head * cfg.head_dim();
-            if mla.is_none()
-                && !is_conv
-                && !is_deltanet
-                && wq.rows != cfg.n_head * cfg.head_dim()
-                && !attn_gate
-            {
+            // Kimi-K3's linear layers size their queries by the KDA heads,
+            // not the attention heads
+            let q_rows = if is_kda {
+                cfg.kda_heads * cfg.kda_hd
+            } else {
+                cfg.n_head * cfg.head_dim()
+            };
+            let attn_gate = mla.is_none() && !is_deltanet && wq.rows == 2 * q_rows;
+            if mla.is_none() && !is_conv && !is_deltanet && wq.rows != q_rows && !attn_gate {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1878,7 +2035,168 @@ impl MoeModel {
             } else {
                 None
             };
-            let head_gate = if is_conv || is_deltanet || g.tensor(&p("attn_gate.weight")).is_none()
+            // Kimi-K3's KDA: a gated delta rule with per-channel decay over a
+            // convolved query, key and value.
+            let kda = if is_kda {
+                let hd = cfg.kda_hd;
+                let nh = cfg.kda_heads;
+                let width = nh * hd;
+                let k = cfg.kda_conv_k;
+                if hd == 0 || nh == 0 || k == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("layer {l}: KDA layer in a file without linear_attn_config"),
+                    ));
+                }
+                let proj = |name: &str, rows: usize, cols: usize| -> io::Result<QMat> {
+                    let w = load_qmat(&g, &p(name))?;
+                    if (w.rows, w.cols) != (rows, cols) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: {name} is {}x{}, expected {rows}x{cols}",
+                                w.rows, w.cols
+                            ),
+                        ));
+                    }
+                    Ok(w)
+                };
+                let q = proj("attn_q.weight", width, cfg.n_embd)?;
+                let k_w = proj("attn_k.weight", width, cfg.n_embd)?;
+                let v_w = proj("attn_v.weight", width, cfg.n_embd)?;
+                // the KDA output gate is `attn_g` here and `ssm_g` in the
+                // GGUF name map colibri uses
+                let g_name = if g.tensor(&p("attn_g.weight")).is_some() {
+                    "attn_g.weight"
+                } else {
+                    "ssm_g.weight"
+                };
+                let g_w = proj(g_name, width, cfg.n_embd)?;
+                let o = proj("attn_output.weight", cfg.n_embd, width)?;
+                let f_a = proj("ssm_f_a.weight", hd, cfg.n_embd)?;
+                let f_b = proj("ssm_f_b.weight", width, hd)?;
+                let beta = proj("ssm_beta.weight", nh, cfg.n_embd)?;
+                let taps = |name: &str| -> io::Result<Vec<f32>> {
+                    let w = load_tensor_f32(&g, &p(name))?.1;
+                    if w.len() != width * k {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: {name} has {} values, expected {}",
+                                w.len(),
+                                width * k
+                            ),
+                        ));
+                    }
+                    Ok(w)
+                };
+                // `ssm_conv1d_{q,k,v}` is the name map's form
+                let tap = |a: &str, b: &str| -> io::Result<Vec<f32>> {
+                    taps(if g.tensor(&p(a)).is_some() { a } else { b })
+                };
+                let conv_q = tap("attn_q_conv1d.weight", "ssm_conv1d_q.weight")?;
+                let conv_k = tap("attn_k_conv1d.weight", "ssm_conv1d_k.weight")?;
+                let conv_v = tap("attn_v_conv1d.weight", "ssm_conv1d_v.weight")?;
+                let dt = load_tensor_f32(&g, &p("ssm_dt.bias"))?.1;
+                if dt.len() != width {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: ssm_dt has {} values, expected {width}",
+                            dt.len()
+                        ),
+                    ));
+                }
+                // a GGUF stores -exp(A_log) per head; a checkpoint stores
+                // A_log as [head_dim] zero-padded per head
+                let a = if g.tensor(&p("ssm_a")).is_some() {
+                    let sa = load_tensor_f32(&g, &p("ssm_a"))?.1;
+                    if sa.len() != nh {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("layer {l}: ssm_a has {} values, expected {nh}", sa.len()),
+                        ));
+                    }
+                    sa.iter().map(|&s| -s).collect::<Vec<f32>>()
+                } else {
+                    let al = load_tensor_f32(&g, &p("ssm_a_log"))?.1;
+                    if al.len() < nh {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("layer {l}: A_log has {} values, expected {nh}", al.len()),
+                        ));
+                    }
+                    al[..nh].iter().map(|&x| x.exp()).collect::<Vec<f32>>()
+                };
+                let norm = load_tensor_f32(&g, &p("ssm_norm.weight"))?.1;
+                if norm.len() != hd {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: ssm_norm has {} weights, expected {hd}",
+                            norm.len()
+                        ),
+                    ));
+                }
+                Some(Kda {
+                    q,
+                    k: k_w,
+                    v: v_w,
+                    g: g_w,
+                    o,
+                    conv_q,
+                    conv_k,
+                    conv_v,
+                    f_a,
+                    f_b,
+                    beta,
+                    dt,
+                    a,
+                    norm,
+                })
+            } else {
+                None
+            };
+            // a score weight is `norm * proj`, which a GGUF stores as one
+            // vector and a checkpoint as the two factors
+            let res_score =
+                |gguf: &str, hf: Option<&str>, n: usize| -> io::Result<Option<Vec<f32>>> {
+                    // GGUF names are global here, so one is also tried as the
+                    // `blk.N.` tensor
+                    let found = optional_vec(gguf)?.or(optional_vec(&p(gguf))?);
+                    if let Some(v) = found {
+                        if v.len() != n {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("layer {l}: {gguf} has {} values, expected {n}", v.len()),
+                            ));
+                        }
+                        return Ok(Some(v));
+                    }
+                    match hf {
+                        Some(hf) => {
+                            let rn = optional_vec(&format!("{hf}_norm.weight"))?;
+                            let rp = optional_vec(&format!("{hf}_proj.weight"))?;
+                            match (rn, rp) {
+                                (Some(a), Some(b)) if a.len() == n && b.len() == n => {
+                                    Ok(Some(a.iter().zip(&b).map(|(x, y)| x * y).collect()))
+                                }
+                                (None, None) => Ok(None),
+                                _ => Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!("layer {l}: {hf} needs norm and proj of {n} values"),
+                                )),
+                            }
+                        }
+                        None => Ok(None),
+                    }
+                };
+            // an MLA layer's gate lives in its `Mla` (it multiplies the
+            // expanded context, not the query)
+            let head_gate = if is_conv
+                || is_deltanet
+                || mla.is_some()
+                || g.tensor(&p("attn_gate.weight")).is_none()
             {
                 None
             } else {
@@ -1920,6 +2238,20 @@ impl MoeModel {
                     )),
                 }
             };
+            // an AttnRes score weight: the GGUF stores norm*proj as one
+            // vector, a checkpoint the two factors separately
+            let attn_sw = res_score(
+                "attn_res_score.weight",
+                Some("self_attention_res"),
+                cfg.n_embd,
+            )?;
+            let mlp_sw = res_score("ffn_res_score.weight", Some("mlp_res"), cfg.n_embd)?;
+            if cfg.res_bs > 0 && (attn_sw.is_none() || mlp_sw.is_none()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("layer {l}: AttnRes needs attn_res_score and ffn_res_score"),
+                ));
+            }
             let latent = match latent_down {
                 Some(down) => {
                     let width = down.rows;
@@ -1943,11 +2275,22 @@ impl MoeModel {
                         }
                         Ok(w)
                     };
+                    // Muse Spark norms before and after the experts, Kimi-K3
+                    // after their sum; each is optional, so one loader
+                    // covers both
+                    let opt = |n: &str| -> io::Result<Option<Vec<f32>>> {
+                        if g.tensor(&p(n)).is_some() {
+                            norm(n).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    };
                     Some(LatentMoe {
                         down,
                         up,
-                        pre_norm: norm("ffn_pre_exp_norm.weight")?,
-                        post_norm: norm("ffn_post_exp_norm.weight")?,
+                        pre_norm: opt("ffn_pre_exp_norm.weight")?,
+                        post_norm: opt("ffn_post_exp_norm.weight")?,
+                        sum_norm: opt("ffn_routed_norm.weight")?,
                     })
                 }
                 None => None,
@@ -1998,6 +2341,9 @@ impl MoeModel {
                 mla,
                 shortconv,
                 deltanet,
+                kda,
+                attn_sw,
+                mlp_sw,
                 head_gate,
                 attn_out_norm: cfg.arch == "muse-spark",
                 attn_resid: resid("attn_resid")?,
@@ -2017,9 +2363,9 @@ impl MoeModel {
                 // a convolution layer keeps a short ring per channel instead
                 // of a KV cache
                 None if l.shortconv.is_some() => (Vec::new(), Vec::new()),
-                // so does a DeltaNet layer, whose recurrent state lives in
-                // `dn_rec`
-                None if l.deltanet.is_some() => (Vec::new(), Vec::new()),
+                // so does a DeltaNet or KDA layer, whose recurrent state
+                // lives in `dn_rec`
+                None if l.deltanet.is_some() || l.kda.is_some() => (Vec::new(), Vec::new()),
                 None => {
                     let kv_dim = cfg.n_head_kv * cfg.head_dim();
                     (
@@ -2037,17 +2383,21 @@ impl MoeModel {
             })
             .collect();
         // DeltaNet layers keep a [k_dim, v_dim] state per value head plus the
-        // ring of their depthwise convolution.
+        // ring of their depthwise convolution; KDA layers keep a [hd, hd]
+        // state per head plus three convolution rings.
         let mut dn_rec = Vec::with_capacity(layers.len());
         let mut conv = conv;
         for (l, layer) in layers.iter().enumerate() {
-            match &layer.deltanet {
-                Some(d) => {
-                    dn_rec.push(vec![0f32; cfg.dn_v_heads * cfg.dn_k_dim * cfg.dn_v_dim]);
-                    let conv_dim = d.qkv.rows;
-                    conv[l] = vec![0f32; conv_dim * (cfg.dn_conv_k - 1)];
-                }
-                None => dn_rec.push(Vec::new()),
+            if let Some(d) = &layer.deltanet {
+                dn_rec.push(vec![0f32; cfg.dn_v_heads * cfg.dn_k_dim * cfg.dn_v_dim]);
+                let conv_dim = d.qkv.rows;
+                conv[l] = vec![0f32; conv_dim * (cfg.dn_conv_k - 1)];
+            } else if layer.kda.is_some() {
+                let width = cfg.kda_heads * cfg.kda_hd;
+                dn_rec.push(vec![0f32; cfg.kda_heads * cfg.kda_hd * cfg.kda_hd]);
+                conv[l] = vec![0f32; 3 * width * cfg.kda_conv_k];
+            } else {
+                dn_rec.push(Vec::new());
             }
         }
         // Tied embeddings: the output projection is the token embedding.
@@ -2071,6 +2421,10 @@ impl MoeModel {
             pos: 0,
             conv,
             dn_rec,
+            out_sw: match g.tensor("output_res_score.weight") {
+                Some(_) => Some(load_tensor_f32(&g, "output_res_score.weight")?.1),
+                None => None,
+            },
             store,
         })
     }
@@ -2136,9 +2490,98 @@ impl MoeModel {
         let mut q = vec![0f32; batch * n_embd * 2];
         let mut k = vec![0f32; batch * kv_dim];
         let mut v = vec![0f32; batch * kv_dim];
+        // Kimi-K3's AttnRes keeps one prefix snapshot per block boundary and
+        // mixes them into each sub-layer's input instead of a plain residual
+        // add. The snapshots and the live count are per forward call.
+        let res_bs = self.cfg.res_bs;
+        let nbmax = if res_bs > 0 {
+            self.layers.len().div_ceil(res_bs)
+        } else {
+            0
+        };
+        let stride = nbmax.max(1) * n_embd;
+        let mut bres = vec![0f32; batch * stride];
+        let mut nb = 0usize;
 
         for (li, layer) in self.layers.iter().enumerate() {
             let rms_eps = self.cfg.rms_eps;
+            if let Some(sw) = &layer.attn_sw {
+                let snap = res_bs > 0 && li % res_bs == 0;
+                if snap && nb >= nbmax {
+                    break;
+                }
+                let mut inp = vec![0f32; batch * n_embd];
+                for b in 0..batch {
+                    let p = &x[b * n_embd..(b + 1) * n_embd];
+                    let row = &mut inp[b * n_embd..(b + 1) * n_embd];
+                    if nb > 0 {
+                        let pref = &bres[b * stride..b * stride + nb * n_embd];
+                        row.copy_from_slice(&res_mix(p, pref, nb, sw, rms_eps));
+                    } else {
+                        row.copy_from_slice(p);
+                    }
+                }
+                if snap {
+                    for b in 0..batch {
+                        let off = b * stride + nb * n_embd;
+                        bres[off..off + n_embd].copy_from_slice(&x[b * n_embd..(b + 1) * n_embd]);
+                    }
+                }
+                // the boundary layer starts a fresh prefix from its own
+                // attention output; the others accumulate onto the running one
+                let have_prefix = !snap;
+                if snap {
+                    nb += 1;
+                }
+                for b in 0..batch {
+                    let hb = rmsnorm(
+                        &inp[b * n_embd..(b + 1) * n_embd],
+                        &layer.attn_norm,
+                        rms_eps,
+                    );
+                    h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
+                }
+                let mut att = vec![0f32; batch * n_embd];
+                if let Some(kd) = &layer.kda {
+                    kda_forward(
+                        &self.cfg,
+                        kd,
+                        &mut self.dn_rec[li],
+                        &mut self.conv[li],
+                        &h,
+                        &mut att,
+                        batch,
+                    );
+                } else if let Some(m) = &layer.mla {
+                    mla_forward(&self.cfg, &mut self.kv[li], m, &h, &mut att, batch, pos0);
+                }
+                for b in 0..batch {
+                    let p = &mut x[b * n_embd..(b + 1) * n_embd];
+                    let a = &att[b * n_embd..(b + 1) * n_embd];
+                    if have_prefix {
+                        for (pj, aj) in p.iter_mut().zip(a) {
+                            *pj += aj;
+                        }
+                    } else {
+                        p.copy_from_slice(a);
+                    }
+                }
+                for b in 0..batch {
+                    let p = &x[b * n_embd..(b + 1) * n_embd];
+                    let pref = &bres[b * stride..b * stride + nb * n_embd];
+                    let mix = match layer.mlp_sw.as_deref() {
+                        Some(w) => res_mix(p, pref, nb, w, rms_eps),
+                        None => p.to_vec(),
+                    };
+                    let hb = rmsnorm(&mix, &layer.ffn_norm, rms_eps);
+                    h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
+                }
+                let mlp = self.ffn_body(layer, &h, batch)?;
+                for (xj, mj) in x.iter_mut().zip(&mlp) {
+                    *xj += mj;
+                }
+                continue;
+            }
             // --- attention ---
             for b in 0..batch {
                 let hb = rmsnorm(&x[b * n_embd..(b + 1) * n_embd], &layer.attn_norm, rms_eps);
@@ -2362,8 +2805,13 @@ impl MoeModel {
             self.forward_ffn_layer(layer, &mut x, batch)?;
         }
 
-        let last = &x[(batch - 1) * n_embd..];
-        let h = rmsnorm(last, &self.output_norm, self.cfg.rms_eps);
+        let mut last = x[(batch - 1) * n_embd..].to_vec();
+        if let Some(sw) = &self.out_sw {
+            let b = batch - 1;
+            let pref = &bres[b * stride..b * stride + nb * n_embd];
+            last = res_mix(&last, pref, nb, sw, self.cfg.rms_eps);
+        }
+        let h = rmsnorm(&last, &self.output_norm, self.cfg.rms_eps);
         let mut logits = vec![0f32; self.output.rows];
         self.output.matvec(&h, &mut logits);
         if self.cfg.logit_scale != 1.0 {
@@ -2396,6 +2844,25 @@ impl MoeModel {
             );
             h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
         }
+        let mut ffn_out = self.ffn_body(layer, &h, batch)?;
+        post_norm(
+            &mut ffn_out,
+            layer.post_ffn_norm.as_ref(),
+            batch,
+            n_embd,
+            cfg,
+        );
+        add_residual(x, &ffn_out, layer.ffn_resid.as_ref(), n_embd);
+        Ok(())
+    }
+
+    /// The FFN itself on the already-normed input `h`: the routed experts
+    /// (with the shared ones) or the dense MLP. The post-norm and the
+    /// residual stay with the caller, so Kimi-K3's AttnRes can mix before
+    /// adding.
+    fn ffn_body(&self, layer: &Layer, h: &[f32], batch: usize) -> io::Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n_embd = cfg.n_embd;
         let mut ffn_out = vec![0f32; batch * n_embd];
         if let Some(router) = &layer.router {
             // Muse Spark runs its experts on a projected latent; the router
@@ -2405,16 +2872,18 @@ impl MoeModel {
                 Some(l) => {
                     let n = l.down.rows;
                     let mut buf = vec![0f32; batch * n];
-                    l.down.matmul(&h, &mut buf, batch);
-                    for b in 0..batch {
-                        let r = rmsnorm(&buf[b * n..(b + 1) * n], &l.pre_norm, cfg.rms_eps);
-                        buf[b * n..(b + 1) * n].copy_from_slice(&r);
+                    l.down.matmul(h, &mut buf, batch);
+                    if let Some(pn) = &l.pre_norm {
+                        for b in 0..batch {
+                            let r = rmsnorm(&buf[b * n..(b + 1) * n], pn, cfg.rms_eps);
+                            buf[b * n..(b + 1) * n].copy_from_slice(&r);
+                        }
                     }
                     Some(buf)
                 }
                 None => None,
             };
-            let inp: &[f32] = lat.as_deref().unwrap_or(&h);
+            let inp: &[f32] = lat.as_deref().unwrap_or(h);
             let width = inp.len() / batch;
             // Route every position, then run each expert once over all the
             // positions that picked it: one pass over its weights instead
@@ -2470,14 +2939,16 @@ impl MoeModel {
                                 .copy_from_slice(&inp[b * width..(b + 1) * width]);
                         }
                         let mut ys = vec![0f32; m * width];
-                        layer.experts[e].forward_batch(&xs, &mut ys, m)?;
+                        layer.experts[e].forward_batch_act(&xs, &mut ys, m, cfg.situ)?;
                         // Muse Spark normalizes every expert's output
                         // before it joins the weighted sum
                         if let Some(l) = &layer.latent {
-                            for r in 0..m {
-                                let y = &mut ys[r * width..(r + 1) * width];
-                                let n = rmsnorm_scaled(y, &l.post_norm, cfg.post_eps);
-                                y.copy_from_slice(&n);
+                            if let Some(pn) = &l.post_norm {
+                                for r in 0..m {
+                                    let y = &mut ys[r * width..(r + 1) * width];
+                                    let n = rmsnorm_scaled(y, pn, cfg.post_eps);
+                                    y.copy_from_slice(&n);
+                                }
                             }
                         }
                         Ok(ys)
@@ -2495,12 +2966,22 @@ impl MoeModel {
                 }
             }
             match &layer.latent {
-                Some(l) => l.up.matmul(&acc, &mut ffn_out, batch),
+                Some(l) => {
+                    // Kimi-K3 normalizes the summed expert output before
+                    // projecting it back up
+                    if let Some(sn) = &l.sum_norm {
+                        for b in 0..batch {
+                            let r = rmsnorm(&acc[b * width..(b + 1) * width], sn, cfg.rms_eps);
+                            acc[b * width..(b + 1) * width].copy_from_slice(&r);
+                        }
+                    }
+                    l.up.matmul(&acc, &mut ffn_out, batch)
+                }
                 None => ffn_out.copy_from_slice(&acc),
             }
             if let Some(shared) = &layer.shared {
                 let mut e_out = vec![0f32; batch * n_embd];
-                shared.forward_batch(&h, &mut e_out, batch)?;
+                shared.forward_batch_act(h, &mut e_out, batch, cfg.situ)?;
                 for b in 0..batch {
                     // a gated shared expert scales by sigmoid(gate(h));
                     // without a gate weight it contributes as is
@@ -2518,17 +2999,9 @@ impl MoeModel {
                 }
             }
         } else if let Some(dense) = &layer.dense {
-            dense.forward_batch(&h, &mut ffn_out, batch)?;
+            dense.forward_batch_act(h, &mut ffn_out, batch, cfg.situ)?;
         }
-        post_norm(
-            &mut ffn_out,
-            layer.post_ffn_norm.as_ref(),
-            batch,
-            n_embd,
-            cfg,
-        );
-        add_residual(x, &ffn_out, layer.ffn_resid.as_ref(), n_embd);
-        Ok(())
+        Ok(ffn_out)
     }
 }
 
@@ -2667,6 +3140,165 @@ fn deltanet_forward(
     }
 }
 
+/// Kimi-K3's AttnRes mix: a softmax over the block prefixes seen so far plus
+/// the current one, each scored by `dot(v, sw) / sqrt(mean(v^2) + eps)`.
+///
+/// `bres` holds the `nb` stored prefixes, `D` values each, and `sw` the
+/// learned score weight of this sub-layer.
+fn res_mix(prefix: &[f32], bres: &[f32], nb: usize, sw: &[f32], eps: f32) -> Vec<f32> {
+    let d = prefix.len();
+    let val = |e: usize| -> &[f32] {
+        if e < nb {
+            &bres[e * d..(e + 1) * d]
+        } else {
+            prefix
+        }
+    };
+    let mut sc = vec![0f32; nb + 1];
+    for (e, s) in sc.iter_mut().enumerate() {
+        let v = val(e);
+        let mut ms = 0f64;
+        let mut dot = 0f64;
+        for i in 0..d {
+            let x = v[i] as f64;
+            ms += x * x;
+            dot += x * sw[i] as f64;
+        }
+        *s = (dot / (ms / d as f64 + eps as f64).sqrt()) as f32;
+    }
+    softmax(&mut sc);
+    let mut out = vec![0f32; d];
+    for (e, &s) in sc.iter().enumerate() {
+        let v = val(e);
+        for i in 0..d {
+            out[i] += s * v[i];
+        }
+    }
+    out
+}
+
+/// The KDA half of a Kimi-K3 layer: a depthwise short convolution on q, k and
+/// v, then a gated delta-rule recurrence with a per-channel decay, then a
+/// gated RMSNorm on each head's readout.
+///
+/// `rec` is the `[heads, head_dim, head_dim]` state and `ring` the
+/// `[3][heads*head_dim][conv_k]` convolution windows.
+fn kda_forward(
+    cfg: &MoeConfig,
+    d: &Kda,
+    rec: &mut [f32],
+    ring: &mut [f32],
+    h: &[f32],
+    out: &mut [f32],
+    batch: usize,
+) {
+    let n_embd = cfg.n_embd;
+    let hd = cfg.kda_hd;
+    let nh = cfg.kda_heads;
+    let k = cfg.kda_conv_k;
+    let width = nh * hd;
+    let qscale = 1.0 / (hd as f32).sqrt();
+    let mut q = vec![0f32; batch * width];
+    let mut kx = vec![0f32; batch * width];
+    let mut v = vec![0f32; batch * width];
+    let mut gp = vec![0f32; batch * width];
+    d.q.matmul(h, &mut q, batch);
+    d.k.matmul(h, &mut kx, batch);
+    d.v.matmul(h, &mut v, batch);
+    d.g.matmul(h, &mut gp, batch);
+    let mut t1 = vec![0f32; batch * hd];
+    d.f_a.matmul(h, &mut t1, batch);
+    let mut graw = vec![0f32; batch * width];
+    d.f_b.matmul(&t1, &mut graw, batch);
+    let mut braw = vec![0f32; batch * nh];
+    d.beta.matmul(h, &mut braw, batch);
+    let mut on = vec![0f32; batch * width];
+    let mut qn = vec![0f32; hd];
+    let mut kn = vec![0f32; hd];
+    let mut alpha = vec![0f32; hd];
+    let mut ks = vec![0f32; hd];
+    let mut vt = vec![0f32; hd];
+    let mut oh = vec![0f32; hd];
+    for b in 0..batch {
+        let base = b * width;
+        // the convolution is causal and depthwise: shift each channel's
+        // window, append the fresh projection, dot with the taps, then silu
+        for (w, (taps, vec)) in [
+            (&d.conv_q, &mut q),
+            (&d.conv_k, &mut kx),
+            (&d.conv_v, &mut v),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for dd in 0..width {
+                let win = &mut ring[(w * width + dd) * k..(w * width + dd + 1) * k];
+                win.rotate_left(1);
+                win[k - 1] = vec[base + dd];
+                let mut acc = 0f32;
+                for j in 0..k {
+                    acc += taps[dd * k + j] * win[j];
+                }
+                vec[base + dd] = silu(acc);
+            }
+        }
+        for hh in 0..nh {
+            let o = base + hh * hd;
+            let (mut sq, mut sk) = (0f32, 0f32);
+            for i in 0..hd {
+                sq += q[o + i] * q[o + i];
+                sk += kx[o + i] * kx[o + i];
+            }
+            sq = 1.0 / (sq + 1e-6).sqrt();
+            sk = 1.0 / (sk + 1e-6).sqrt();
+            for i in 0..hd {
+                qn[i] = q[o + i] * sq * qscale;
+                kn[i] = kx[o + i] * sk;
+            }
+            // per-channel decay: a bounded sigmoid of the state's magnitude
+            for i in 0..hd {
+                // dt is per channel, so it is indexed by the head's offset
+                // rather than the batch-absolute one
+                let z = graw[o + i] + d.dt[hh * hd + i];
+                alpha[i] = (cfg.gate_lb * sigmoid(d.a[hh] * z)).exp();
+            }
+            let beta = sigmoid(braw[b * nh + hh]);
+            let s = &mut rec[hh * hd * hd..(hh + 1) * hd * hd];
+            ks.fill(0.0);
+            for i in 0..hd {
+                let row = &mut s[i * hd..(i + 1) * hd];
+                let (al, kv) = (alpha[i], kn[i]);
+                for (j, r) in row.iter_mut().enumerate() {
+                    *r *= al;
+                    ks[j] += kv * *r;
+                }
+            }
+            for j in 0..hd {
+                vt[j] = (v[o + j] - ks[j]) * beta;
+            }
+            oh.fill(0.0);
+            for i in 0..hd {
+                let row = &mut s[i * hd..(i + 1) * hd];
+                let (kv, qq) = (kn[i], qn[i]);
+                for (j, r) in row.iter_mut().enumerate() {
+                    *r += kv * vt[j];
+                    oh[j] += qq * *r;
+                }
+            }
+            let mut ms = 0f64;
+            for &x in oh.iter() {
+                ms += (x as f64) * (x as f64);
+            }
+            let r = 1.0 / (((ms / hd as f64) as f32) + cfg.rms_eps).sqrt();
+            for j in 0..hd {
+                on[o + j] = oh[j] * r * d.norm[j] * sigmoid(gp[o + j]);
+            }
+        }
+    }
+    d.o.matmul(&on, out, batch);
+    debug_assert_eq!(out.len(), batch * n_embd);
+}
+
 /// The attention half of an MLA layer, added into `x`.
 ///
 /// The KV cache holds the compressed latent (normalised `kv_a` output of
@@ -2789,6 +3421,15 @@ fn mla_forward(
                 }
             });
     }
+    // a per-head output gate: sigmoid of a projection of the layer input,
+    // applied to the expanded context before the output projection
+    if let Some(g) = &m.gate {
+        let mut gv = vec![0f32; batch * n_head * v_head];
+        g.matmul(h, &mut gv, batch);
+        for (a, &gv) in attn.iter_mut().zip(&gv) {
+            *a *= sigmoid(gv);
+        }
+    }
     let mut attn_out = vec![0f32; batch * n_embd];
     m.o.matmul(&attn, &mut attn_out, batch);
     for i in 0..batch * n_embd {
@@ -2883,6 +3524,12 @@ mod tests {
             dn_v_dim: 0,
             dn_conv_k: 0,
             full_attention_interval: 0,
+            kda_heads: 0,
+            kda_hd: 0,
+            kda_conv_k: 0,
+            gate_lb: -5.0,
+            res_bs: 0,
+            situ: None,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -2956,6 +3603,9 @@ mod tests {
                         ffn_resid: None,
                         latent: None,
                         deltanet: None,
+                        kda: None,
+                        attn_sw: None,
+                        mlp_sw: None,
                     })
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
@@ -2965,6 +3615,7 @@ mod tests {
                     .collect(),
                 conv: (0..n_layer).map(|_| Vec::new()).collect(),
                 dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
+                out_sw: None,
                 pos: 0,
                 store: None,
             }
@@ -5680,8 +6331,11 @@ mod tests {
         let latent = model.layers[0].latent.as_ref().unwrap();
         assert_eq!(latent.down.rows, fixture.latent);
         assert_eq!(latent.up.cols, fixture.latent);
-        assert_eq!(latent.pre_norm.len(), fixture.latent);
-        assert_eq!(latent.post_norm.len(), fixture.latent);
+        assert_eq!(latent.pre_norm.as_ref().map(Vec::len), Some(fixture.latent));
+        assert_eq!(
+            latent.post_norm.as_ref().map(Vec::len),
+            Some(fixture.latent)
+        );
 
         let want = fixture.forward(&[5, 1, 4]);
         assert_eq!(logits.len(), want.len());
@@ -6307,6 +6961,800 @@ mod tests {
             model.conv[0].len(),
             fixture.conv_dim() * (fixture.conv_k - 1)
         );
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+    /// One layer of the Kimi-K3 fixture: a KDA (linear) layer or an MLA one,
+    /// both feeding a latent MoE, with AttnRes score weights.
+    struct KimiLayer {
+        mla: bool,
+        attn_norm: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        attn_sw: Vec<f32>,
+        mlp_sw: Vec<f32>,
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        wg: Vec<f32>,
+        wo: Vec<f32>,
+        conv_q: Vec<f32>,
+        conv_k: Vec<f32>,
+        conv_v: Vec<f32>,
+        f_a: Vec<f32>,
+        f_b: Vec<f32>,
+        beta_w: Vec<f32>,
+        dt: Vec<f32>,
+        ssm_a: Vec<f32>,
+        kda_norm: Vec<f32>,
+        q_a: Vec<f32>,
+        q_a_norm: Vec<f32>,
+        q_b: Vec<f32>,
+        kv_a: Vec<f32>,
+        kv_a_norm: Vec<f32>,
+        k_b: Vec<f32>,
+        v_b: Vec<f32>,
+        mla_o: Vec<f32>,
+        mla_gate: Vec<f32>,
+        router: Vec<f32>,
+        router_bias: Vec<f32>,
+        lat_down: Vec<f32>,
+        lat_up: Vec<f32>,
+        lat_norm: Vec<f32>,
+        exp_gate: Vec<f32>,
+        exp_up: Vec<f32>,
+        exp_down: Vec<f32>,
+        sh_gate: Vec<f32>,
+        sh_up: Vec<f32>,
+        sh_down: Vec<f32>,
+    }
+
+    /// A tiny Kimi-K3: one KDA layer, one MLA layer, AttnRes blocks of two
+    /// layers, latent MoE with one shared expert everywhere.
+    struct KimiFixture {
+        e: usize,
+        vocab: usize,
+        n_layer: usize,
+        nh: usize,
+        hd: usize,
+        k: usize,
+        heads: usize,
+        nope: usize,
+        nrope: usize,
+        vh: usize,
+        kvl: usize,
+        ql: usize,
+        res_bs: usize,
+        n_expert: usize,
+        topk: usize,
+        n_ff: usize,
+        latent: usize,
+        sh_ff: usize,
+        b1: f32,
+        b2: f32,
+        gate_lb: f32,
+        eps: f32,
+        theta: f32,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        out_sw: Vec<f32>,
+        layers: Vec<KimiLayer>,
+    }
+
+    impl KimiFixture {
+        fn new() -> Self {
+            let mut r = Lcg(0x2b17_9e4d);
+            let (e, vocab, n_layer) = (8, 6, 2);
+            let (nh, hd, k) = (2, 2, 2);
+            let (heads, nope, nrope, vh, kvl, ql) = (2, 2, 2, 2, 2, 4);
+            let (res_bs, n_expert, topk, n_ff, latent, sh_ff) = (2, 4, 2, 3, 3, 4);
+            let width = nh * hd;
+            let layers = (0..n_layer)
+                .map(|li| KimiLayer {
+                    mla: li % 2 == 1,
+                    attn_norm: r.unit(e),
+                    ffn_norm: r.unit(e),
+                    attn_sw: r.vec(e, 1.0),
+                    mlp_sw: r.vec(e, 1.0),
+                    wq: r.vec(width * e, 1.0),
+                    wk: r.vec(width * e, 1.0),
+                    wv: r.vec(width * e, 1.0),
+                    wg: r.vec(width * e, 1.0),
+                    wo: r.vec(e * width, 1.0),
+                    conv_q: r.vec(width * k, 1.0),
+                    conv_k: r.vec(width * k, 1.0),
+                    conv_v: r.vec(width * k, 1.0),
+                    f_a: r.vec(hd * e, 1.0),
+                    f_b: r.vec(width * hd, 1.0),
+                    beta_w: r.vec(nh * e, 1.0),
+                    dt: r.vec(width, 1.0),
+                    // negative, as in a real GGUF where ssm_a = -A
+                    ssm_a: r.vec(nh, 1.0).iter().map(|v| -v.abs() - 0.1).collect(),
+                    kda_norm: r.unit(hd),
+                    q_a: r.vec(ql * e, 1.0),
+                    q_a_norm: r.unit(ql),
+                    q_b: r.vec(heads * (nope + nrope) * ql, 1.0),
+                    kv_a: r.vec((kvl + nrope) * e, 1.0),
+                    kv_a_norm: r.unit(kvl),
+                    k_b: r.vec(heads * kvl * nope, 1.0),
+                    v_b: r.vec(heads * vh * kvl, 1.0),
+                    mla_o: r.vec(e * heads * vh, 1.0),
+                    mla_gate: r.vec(heads * vh * e, 1.0),
+                    router: r.vec(n_expert * e, 1.0),
+                    router_bias: r.vec(n_expert, 0.5),
+                    lat_down: r.vec(latent * e, 1.0),
+                    lat_up: r.vec(e * latent, 1.0),
+                    lat_norm: r.unit(latent),
+                    exp_gate: r.vec(n_expert * n_ff * latent, 1.0),
+                    exp_up: r.vec(n_expert * n_ff * latent, 1.0),
+                    exp_down: r.vec(n_expert * latent * n_ff, 1.0),
+                    sh_gate: r.vec(sh_ff * e, 1.0),
+                    sh_up: r.vec(sh_ff * e, 1.0),
+                    sh_down: r.vec(e * sh_ff, 1.0),
+                })
+                .collect();
+            KimiFixture {
+                e,
+                vocab,
+                n_layer,
+                nh,
+                hd,
+                k,
+                heads,
+                nope,
+                nrope,
+                vh,
+                kvl,
+                ql,
+                res_bs,
+                n_expert,
+                topk,
+                n_ff,
+                latent,
+                sh_ff,
+                b1: 2.0,
+                b2: 1.5,
+                gate_lb: -5.0,
+                eps: 1e-5,
+                theta: 10_000.0,
+                embd: r.vec(vocab * e, 1.0),
+                out_norm: r.unit(e),
+                out_sw: r.vec(e, 1.0),
+                layers,
+            }
+        }
+
+        /// AttnRes: softmax over the stored prefixes plus the live one, each
+        /// scored by `dot(v, sw) / sqrt(mean(v^2) + eps)`.
+        fn mix(&self, prefix: &[f32], bres: &[f32], nb: usize, sw: &[f32]) -> Vec<f32> {
+            let d = prefix.len();
+            let cand = |e: usize| -> &[f32] {
+                if e < nb {
+                    &bres[e * d..(e + 1) * d]
+                } else {
+                    prefix
+                }
+            };
+            let mut sc = vec![0f32; nb + 1];
+            for (e, s) in sc.iter_mut().enumerate() {
+                let v = cand(e);
+                let mut ms = 0f64;
+                let mut dp = 0f64;
+                for i in 0..d {
+                    let x = v[i] as f64;
+                    ms += x * x;
+                    dp += x * sw[i] as f64;
+                }
+                *s = (dp / (ms / d as f64 + self.eps as f64).sqrt()) as f32;
+            }
+            softmax(&mut sc);
+            let mut out = vec![0f32; d];
+            for (e, &s) in sc.iter().enumerate() {
+                let v = cand(e);
+                for i in 0..d {
+                    out[i] += s * v[i];
+                }
+            }
+            out
+        }
+
+        #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+        fn kda(
+            &self,
+            l: &KimiLayer,
+            rec: &mut [f32],
+            rq: &mut [f32],
+            rk: &mut [f32],
+            rv: &mut [f32],
+            h: &[f32],
+        ) -> Vec<f32> {
+            let (hd, nh, k) = (self.hd, self.nh, self.k);
+            let width = nh * hd;
+            let mut q = matvec(&l.wq, h, width);
+            let mut kx = matvec(&l.wk, h, width);
+            let mut v = matvec(&l.wv, h, width);
+            let gp = matvec(&l.wg, h, width);
+            let t1 = matvec(&l.f_a, h, hd);
+            let graw = matvec(&l.f_b, &t1, width);
+            let braw = matvec(&l.beta_w, h, nh);
+            let conv = |taps: &[f32], vec: &mut [f32], ring: &mut [f32]| {
+                for d in 0..width {
+                    let win = &mut ring[d * k..(d + 1) * k];
+                    win.rotate_left(1);
+                    win[k - 1] = vec[d];
+                    let mut acc = 0f32;
+                    for j in 0..k {
+                        acc += taps[d * k + j] * win[j];
+                    }
+                    vec[d] = silu(acc);
+                }
+            };
+            conv(&l.conv_q, &mut q, rq);
+            conv(&l.conv_k, &mut kx, rk);
+            conv(&l.conv_v, &mut v, rv);
+            let qscale = 1.0 / (hd as f32).sqrt();
+            let mut on = vec![0f32; width];
+            for hh in 0..nh {
+                let o = hh * hd;
+                let (mut sq, mut sk) = (0f32, 0f32);
+                for i in 0..hd {
+                    sq += q[o + i] * q[o + i];
+                    sk += kx[o + i] * kx[o + i];
+                }
+                sq = 1.0 / (sq + 1e-6).sqrt();
+                sk = 1.0 / (sk + 1e-6).sqrt();
+                let qn: Vec<f32> = (0..hd).map(|i| q[o + i] * sq * qscale).collect();
+                let kn: Vec<f32> = (0..hd).map(|i| kx[o + i] * sk).collect();
+                let alpha: Vec<f32> = (0..hd)
+                    .map(|i| {
+                        // GGUF stores ssm_a = -A, and the decay uses A
+                        (self.gate_lb * sigmoid(-l.ssm_a[hh] * (graw[o + i] + l.dt[o + i]))).exp()
+                    })
+                    .collect();
+                let beta = sigmoid(braw[hh]);
+                let s = &mut rec[hh * hd * hd..(hh + 1) * hd * hd];
+                let mut ks = vec![0f32; hd];
+                for i in 0..hd {
+                    for j in 0..hd {
+                        s[i * hd + j] *= alpha[i];
+                        ks[j] += kn[i] * s[i * hd + j];
+                    }
+                }
+                let vt: Vec<f32> = (0..hd).map(|j| (v[o + j] - ks[j]) * beta).collect();
+                let mut oh = vec![0f32; hd];
+                for i in 0..hd {
+                    for j in 0..hd {
+                        s[i * hd + j] += kn[i] * vt[j];
+                        oh[j] += qn[i] * s[i * hd + j];
+                    }
+                }
+                let ms: f64 = oh.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                let rr = 1.0 / (((ms / hd as f64) as f32) + self.eps).sqrt();
+                for j in 0..hd {
+                    on[o + j] = oh[j] * rr * l.kda_norm[j] * sigmoid(gp[o + j]);
+                }
+            }
+            matvec(&l.wo, &on, self.e)
+        }
+
+        #[allow(clippy::needless_range_loop)]
+        fn mla(
+            &self,
+            l: &KimiLayer,
+            kv: &mut (Vec<f32>, Vec<f32>),
+            h: &[f32],
+            pos: usize,
+        ) -> Vec<f32> {
+            let (heads, nope, nrope, vh, kvl) =
+                (self.heads, self.nope, self.nrope, self.vh, self.kvl);
+            let qk_head = nope + nrope;
+            let scale = 1.0 / (qk_head as f32).sqrt();
+            let qr = rmsnorm(&matvec(&l.q_a, h, self.ql), &l.q_a_norm, self.eps);
+            let q = matvec(&l.q_b, &qr, heads * qk_head);
+            let comp = matvec(&l.kv_a, h, kvl + nrope);
+            let lat = rmsnorm(&comp[..kvl], &l.kv_a_norm, self.eps);
+            kv.0[pos * kvl..(pos + 1) * kvl].copy_from_slice(&lat);
+            kv.1[pos * nrope..(pos + 1) * nrope].copy_from_slice(&comp[kvl..]);
+            let gv = matvec(&l.mla_gate, h, heads * vh);
+            let mut attn = vec![0f32; heads * vh];
+            for hh in 0..heads {
+                let qb = &q[hh * qk_head..(hh + 1) * qk_head];
+                let mut qabs = vec![0f32; kvl];
+                for d in 0..nope {
+                    for r in 0..kvl {
+                        qabs[r] += qb[d] * l.k_b[(hh * kvl + r) * nope + d];
+                    }
+                }
+                let qrope = &qb[nope..];
+                let mut scores = vec![0f32; pos + 1];
+                for (t, s) in scores.iter_mut().enumerate() {
+                    let lt = &kv.0[t * kvl..(t + 1) * kvl];
+                    let rt = &kv.1[t * nrope..(t + 1) * nrope];
+                    *s = (dot(&qabs, lt) + dot(qrope, rt)) * scale;
+                }
+                softmax(&mut scores);
+                let mut clat = vec![0f32; kvl];
+                for (t, &w) in scores.iter().enumerate() {
+                    for c in 0..kvl {
+                        clat[c] += w * kv.0[t * kvl + c];
+                    }
+                }
+                for j in 0..vh {
+                    let row = &l.v_b[(hh * vh + j) * kvl..(hh * vh + j + 1) * kvl];
+                    attn[hh * vh + j] = dot(row, &clat) * sigmoid(gv[hh * vh + j]);
+                }
+            }
+            matvec(&l.mla_o, &attn, self.e)
+        }
+
+        #[allow(clippy::needless_range_loop)]
+        fn moe(&self, l: &KimiLayer, h: &[f32]) -> Vec<f32> {
+            let mut logits = matvec(&l.router, h, self.n_expert);
+            for s in logits.iter_mut() {
+                *s = sigmoid(*s);
+            }
+            let mut order: Vec<usize> = (0..self.n_expert).collect();
+            order.sort_unstable_by(|&a, &c| {
+                (logits[c] + l.router_bias[c]).total_cmp(&(logits[a] + l.router_bias[a]))
+            });
+            let top = &order[..self.topk];
+            let wsum: f32 = top.iter().map(|&e| logits[e]).sum();
+            let z = matvec(&l.lat_down, h, self.latent);
+            let mut u = vec![0f32; self.latent];
+            for &e in top {
+                let gate = matvec(
+                    &l.exp_gate[e * self.n_ff * self.latent..(e + 1) * self.n_ff * self.latent],
+                    &z,
+                    self.n_ff,
+                );
+                let up = matvec(
+                    &l.exp_up[e * self.n_ff * self.latent..(e + 1) * self.n_ff * self.latent],
+                    &z,
+                    self.n_ff,
+                );
+                let act: Vec<f32> = gate
+                    .iter()
+                    .zip(&up)
+                    .map(|(&g, &x)| situ_gate(g, x, self.b1, self.b2))
+                    .collect();
+                let down = matvec(
+                    &l.exp_down[e * self.latent * self.n_ff..(e + 1) * self.latent * self.n_ff],
+                    &act,
+                    self.latent,
+                );
+                for j in 0..self.latent {
+                    u[j] += logits[e] / wsum * down[j];
+                }
+            }
+            let un = rmsnorm(&u, &l.lat_norm, self.eps);
+            let mut out = matvec(&l.lat_up, &un, self.e);
+            let sg = matvec(&l.sh_gate, h, self.sh_ff);
+            let su = matvec(&l.sh_up, h, self.sh_ff);
+            let sact: Vec<f32> = sg
+                .iter()
+                .zip(&su)
+                .map(|(&g, &x)| situ_gate(g, x, self.b1, self.b2))
+                .collect();
+            let sd = matvec(&l.sh_down, &sact, self.e);
+            for (o, &s) in out.iter_mut().zip(&sd) {
+                *o += s;
+            }
+            out
+        }
+
+        #[allow(clippy::needless_range_loop)]
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let d = self.e;
+            let batch = tokens.len();
+            let n_ctx = 16;
+            let nbmax = self.n_layer.div_ceil(self.res_bs);
+            let stride = nbmax * d;
+            let mut bres = vec![0f32; batch * stride];
+            let mut nb = 0usize;
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| self.embd[t as usize * d..(t as usize + 1) * d].to_vec())
+                .collect();
+            let mut kv: Vec<(Vec<f32>, Vec<f32>)> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.mla {
+                        (vec![0f32; n_ctx * self.kvl], vec![0f32; n_ctx * self.nrope])
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                })
+                .collect();
+            let mut rec: Vec<Vec<f32>> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.mla {
+                        Vec::new()
+                    } else {
+                        vec![0f32; self.nh * self.hd * self.hd]
+                    }
+                })
+                .collect();
+            let mut ring: Vec<[Vec<f32>; 3]> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.mla {
+                        [Vec::new(), Vec::new(), Vec::new()]
+                    } else {
+                        let n = self.nh * self.hd * self.k;
+                        [vec![0f32; n], vec![0f32; n], vec![0f32; n]]
+                    }
+                })
+                .collect();
+            for (li, l) in self.layers.iter().enumerate() {
+                let snap = li % self.res_bs == 0;
+                let mut inp = vec![vec![0f32; d]; batch];
+                for b in 0..batch {
+                    inp[b] = if nb > 0 {
+                        self.mix(
+                            &x[b],
+                            &bres[b * stride..b * stride + nb * d],
+                            nb,
+                            &l.attn_sw,
+                        )
+                    } else {
+                        x[b].clone()
+                    };
+                    if snap {
+                        bres[b * stride + nb * d..b * stride + (nb + 1) * d].copy_from_slice(&x[b]);
+                    }
+                }
+                let have_prefix = !snap;
+                if snap {
+                    nb += 1;
+                }
+                for b in 0..batch {
+                    let nrm = rmsnorm(&inp[b], &l.attn_norm, self.eps);
+                    let att = if l.mla {
+                        self.mla(l, &mut kv[li], &nrm, b)
+                    } else {
+                        let [rq, rk, rv] = &mut ring[li];
+                        self.kda(l, &mut rec[li], rq, rk, rv, &nrm)
+                    };
+                    if have_prefix {
+                        for (xi, &a) in x[b].iter_mut().zip(&att) {
+                            *xi += a;
+                        }
+                    } else {
+                        x[b].copy_from_slice(&att);
+                    }
+                }
+                for b in 0..batch {
+                    let mix =
+                        self.mix(&x[b], &bres[b * stride..b * stride + nb * d], nb, &l.mlp_sw);
+                    let nrm = rmsnorm(&mix, &l.ffn_norm, self.eps);
+                    let mlp = self.moe(l, &nrm);
+                    for (xi, &m) in x[b].iter_mut().zip(&mlp) {
+                        *xi += m;
+                    }
+                }
+            }
+            let last = batch - 1;
+            let mix = self.mix(
+                &x[last],
+                &bres[last * stride..last * stride + nb * d],
+                nb,
+                &self.out_sw,
+            );
+            let h = rmsnorm(&mix, &self.out_norm, self.eps);
+            matvec(&self.embd, &h, self.vocab)
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            let (e, vocab) = (self.e, self.vocab);
+            let (nh, hd, k) = (self.nh, self.hd, self.k);
+            let width = nh * hd;
+            let (heads, nope, nrope, vh, kvl, ql) = (
+                self.heads, self.nope, self.nrope, self.vh, self.kvl, self.ql,
+            );
+            let qk_head = nope + nrope;
+            let meta: Vec<(&str, MetaValue)> = vec![
+                ("general.architecture", MetaValue::String("kimi-k3".into())),
+                ("kimi-k3.context_length", MetaValue::U32(16)),
+                ("kimi-k3.embedding_length", MetaValue::U32(e as u32)),
+                ("kimi-k3.block_count", MetaValue::U32(self.n_layer as u32)),
+                (
+                    "kimi-k3.feed_forward_length",
+                    MetaValue::U32(self.sh_ff as u32),
+                ),
+                ("kimi-k3.expert_count", MetaValue::U32(self.n_expert as u32)),
+                (
+                    "kimi-k3.expert_used_count",
+                    MetaValue::U32(self.topk as u32),
+                ),
+                (
+                    "kimi-k3.expert_feed_forward_length",
+                    MetaValue::U32(self.n_ff as u32),
+                ),
+                ("kimi-k3.attention.head_count", MetaValue::U32(heads as u32)),
+                (
+                    "kimi-k3.attention.key_length",
+                    MetaValue::U32(qk_head as u32),
+                ),
+                (
+                    "kimi-k3.attention.key_length_mla",
+                    MetaValue::U32(qk_head as u32),
+                ),
+                (
+                    "kimi-k3.attention.value_length_mla",
+                    MetaValue::U32(vh as u32),
+                ),
+                ("kimi-k3.attention.kv_lora_rank", MetaValue::U32(kvl as u32)),
+                ("kimi-k3.rope.dimension_count", MetaValue::U32(nrope as u32)),
+                ("kimi-k3.rope.freq_base", MetaValue::F32(self.theta)),
+                (
+                    "kimi-k3.attention.layer_norm_rms_epsilon",
+                    MetaValue::F32(self.eps),
+                ),
+                ("kimi-k3.linear_attn.head_count", MetaValue::U32(nh as u32)),
+                ("kimi-k3.linear_attn.head_dim", MetaValue::U32(hd as u32)),
+                ("kimi-k3.linear_attn.conv_kernel", MetaValue::U32(k as u32)),
+                (
+                    "kimi-k3.linear_attn.gate_lower_bound",
+                    MetaValue::F32(self.gate_lb),
+                ),
+                (
+                    "kimi-k3.attn_res_block_size",
+                    MetaValue::U32(self.res_bs as u32),
+                ),
+                ("kimi-k3.activation_situ_beta", MetaValue::F32(self.b1)),
+                (
+                    "kimi-k3.activation_situ_linear_beta",
+                    MetaValue::F32(self.b2),
+                ),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![e as u64, vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![e as u64],
+                    self.out_norm.clone(),
+                ),
+                (
+                    "output_res_score.weight".into(),
+                    vec![e as u64],
+                    self.out_sw.clone(),
+                ),
+            ];
+            for (i, l) in self.layers.iter().enumerate() {
+                let p = |n: &str| format!("blk.{i}.{n}");
+                owned.push((p("attn_norm.weight"), vec![e as u64], l.attn_norm.clone()));
+                owned.push((p("ffn_norm.weight"), vec![e as u64], l.ffn_norm.clone()));
+                owned.push((
+                    p("attn_res_score.weight"),
+                    vec![e as u64],
+                    l.attn_sw.clone(),
+                ));
+                owned.push((p("ffn_res_score.weight"), vec![e as u64], l.mlp_sw.clone()));
+                if l.mla {
+                    owned.push((
+                        p("attn_q_a.weight"),
+                        vec![e as u64, ql as u64],
+                        l.q_a.clone(),
+                    ));
+                    owned.push((
+                        p("attn_q_a_norm.weight"),
+                        vec![ql as u64],
+                        l.q_a_norm.clone(),
+                    ));
+                    owned.push((
+                        p("attn_q_b.weight"),
+                        vec![ql as u64, (heads * qk_head) as u64],
+                        l.q_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_kv_a_mqa.weight"),
+                        vec![e as u64, (kvl + nrope) as u64],
+                        l.kv_a.clone(),
+                    ));
+                    owned.push((
+                        p("attn_kv_a_norm.weight"),
+                        vec![kvl as u64],
+                        l.kv_a_norm.clone(),
+                    ));
+                    owned.push((
+                        p("attn_k_b.weight"),
+                        vec![nope as u64, (heads * kvl) as u64],
+                        l.k_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_v_b.weight"),
+                        vec![kvl as u64, (heads * vh) as u64],
+                        l.v_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_output.weight"),
+                        vec![(heads * vh) as u64, e as u64],
+                        l.mla_o.clone(),
+                    ));
+                    owned.push((
+                        p("attn_gate.weight"),
+                        vec![e as u64, (heads * vh) as u64],
+                        l.mla_gate.clone(),
+                    ));
+                } else {
+                    owned.push((
+                        p("attn_q.weight"),
+                        vec![e as u64, width as u64],
+                        l.wq.clone(),
+                    ));
+                    owned.push((
+                        p("attn_k.weight"),
+                        vec![e as u64, width as u64],
+                        l.wk.clone(),
+                    ));
+                    owned.push((
+                        p("attn_v.weight"),
+                        vec![e as u64, width as u64],
+                        l.wv.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_g.weight"),
+                        vec![e as u64, width as u64],
+                        l.wg.clone(),
+                    ));
+                    owned.push((
+                        p("attn_output.weight"),
+                        vec![width as u64, e as u64],
+                        l.wo.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_q.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_q.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_k.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_k.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_v.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_v.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_f_a.weight"),
+                        vec![e as u64, hd as u64],
+                        l.f_a.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_f_b.weight"),
+                        vec![hd as u64, width as u64],
+                        l.f_b.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_beta.weight"),
+                        vec![e as u64, nh as u64],
+                        l.beta_w.clone(),
+                    ));
+                    owned.push((p("ssm_dt.bias"), vec![width as u64], l.dt.clone()));
+                    owned.push((p("ssm_a"), vec![nh as u64], l.ssm_a.clone()));
+                    owned.push((p("ssm_norm.weight"), vec![hd as u64], l.kda_norm.clone()));
+                }
+                owned.push((
+                    p("ffn_gate_inp.weight"),
+                    vec![e as u64, self.n_expert as u64],
+                    l.router.clone(),
+                ));
+                owned.push((
+                    p("exp_probs_b.bias"),
+                    vec![self.n_expert as u64],
+                    l.router_bias.clone(),
+                ));
+                owned.push((
+                    p("ffn_latent_down.weight"),
+                    vec![e as u64, self.latent as u64],
+                    l.lat_down.clone(),
+                ));
+                owned.push((
+                    p("ffn_latent_up.weight"),
+                    vec![self.latent as u64, e as u64],
+                    l.lat_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_routed_norm.weight"),
+                    vec![self.latent as u64],
+                    l.lat_norm.clone(),
+                ));
+                owned.push((
+                    p("ffn_gate_exps.weight"),
+                    vec![self.latent as u64, self.n_ff as u64, self.n_expert as u64],
+                    l.exp_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_up_exps.weight"),
+                    vec![self.latent as u64, self.n_ff as u64, self.n_expert as u64],
+                    l.exp_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_down_exps.weight"),
+                    vec![self.n_ff as u64, self.latent as u64, self.n_expert as u64],
+                    l.exp_down.clone(),
+                ));
+                owned.push((
+                    p("ffn_gate_shexp.weight"),
+                    vec![e as u64, self.sh_ff as u64],
+                    l.sh_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_up_shexp.weight"),
+                    vec![e as u64, self.sh_ff as u64],
+                    l.sh_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_down_shexp.weight"),
+                    vec![self.sh_ff as u64, e as u64],
+                    l.sh_down.clone(),
+                ));
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn kimi_k3_gguf_matches_a_reference_forward() {
+        let fixture = KimiFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-kimi-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+
+        assert_eq!(model.cfg.arch, "kimi-k3");
+        assert_eq!(MoeConfig::rope_layout("kimi-k3"), RopeLayout::HalfSplit);
+        assert_eq!(model.cfg.kda_heads, fixture.nh);
+        assert_eq!(model.cfg.kda_hd, fixture.hd);
+        assert_eq!(model.cfg.kda_conv_k, fixture.k);
+        assert_eq!(model.cfg.res_bs, fixture.res_bs);
+        assert_eq!(model.cfg.gate_lb, fixture.gate_lb);
+        assert_eq!(model.cfg.situ, Some((fixture.b1, fixture.b2)));
+        assert!(model.cfg.is_moe());
+        assert!(model.layers[0].kda.is_some());
+        assert!(model.layers[0].mla.is_none());
+        assert!(model.layers[1].mla.is_some());
+        assert!(model.layers[1].mla.as_ref().unwrap().gate.is_some());
+        assert!(model.out_sw.is_some());
+        assert!(model.kv[0].0.is_empty());
+        assert_eq!(model.kv[1].0.len(), 16 * fixture.kvl);
+        assert_eq!(model.dn_rec[0].len(), fixture.nh * fixture.hd * fixture.hd);
+        assert_eq!(model.dn_rec[1].len(), 0);
+        assert_eq!(model.conv[0].len(), 3 * fixture.nh * fixture.hd * fixture.k);
+        assert_eq!(model.conv[1].len(), 0);
 
         let want = fixture.forward(&[5, 1, 4]);
         assert_eq!(logits.len(), want.len());

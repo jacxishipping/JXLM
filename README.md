@@ -15,15 +15,15 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA) (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
 Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
 8-core CPU.
 
-Upstream colibri's other families (Qwen3.5, DeepSeek-V4, GLM5,
-Kimi K3, Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
+Upstream colibri's other families (DeepSeek-V4, GLM5,
+Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
 refusal naming the mechanism JXML has not ported yet (DeltaNet, the sparse
 indexer, looped layers, and so on) instead of misinterpreting their weights.
 
@@ -77,6 +77,22 @@ gate) before `ssm_out`. Its state and conv ring are carried across tokens;
 no KV cache and no rope. Attention layers store `[query | gate]` per head,
 apply per-head q/k RMSNorm over the query half, partial HalfSplit rope, and
 multiply the attention output by `sigmoid(gate)`.
+
+Kimi K3 mixes KDA linear-attention layers with MLA layers under AttnRes.
+AttnRes replaces the plain residual stream: every `attn_res_block_size`
+layers the current hidden state is snapshotted as a new residual prefix, and
+each sub-layer input is a softmax mix over the stored prefixes plus the
+running one (scores are `dot / sqrt(mean square + eps)`, the mix is a weighted
+sum), with a separate score vector for attention, the MLP and the output. A
+KDA layer is a gated delta rule with a per-channel decay
+`exp(gate_lower_bound * sigmoid(A * (g + dt)))` (`A = -ssm_a`), a causal
+depthwise short conv, L2-normalised q/k (q scaled by `1/sqrt(head_dim)`) and a
+gated head norm before `o_proj`; its state and conv ring persist across
+tokens. MLA layers reuse the absorbed-latent path and add a sigmoid output
+gate over the expanded context. The experts and the dense FFN use SiTU-GLU
+(`b1*tanh(g/b1)*sigmoid(g)` times `b2*tanh(u/b2)`), the MoE keeps the routed
+experts at a latent width with a routed norm before `up`, and the shared
+experts run at full width.
 
 ## Building
 
