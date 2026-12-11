@@ -12,7 +12,7 @@
 //! whole hidden vector with per-layer weights, then rotated per head in the
 //! half-split (GPT-NeoX / HF `rotate_half`) layout.
 
-use crate::expert_store::{ExpertKind, ExpertKey, ExpertRef, ExpertStore, PlaneLoc};
+use crate::expert_store::{ExpertKey, ExpertKind, ExpertRef, ExpertStore, PlaneLoc};
 use crate::gguf::{GgmlType, GgufFile, MetaValue};
 use crate::quant::{
     dequantize, dot_q2_k_q8, dot_q3_k_q8, dot_q4_0_q8, dot_q4_k_q8, dot_q5_k_q8, dot_q6_k_q8,
@@ -93,7 +93,8 @@ impl MoeConfig {
                 .and_then(|v| v.as_f32())
                 .unwrap_or(10_000.0),
             norm_topk: matches!(
-                g.get_meta(&p("expert_weights_norm")).or_else(|| g.get_meta("norm_topk_prob")),
+                g.get_meta(&p("expert_weights_norm"))
+                    .or_else(|| g.get_meta("norm_topk_prob")),
                 Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1))
             ),
         })
@@ -183,7 +184,9 @@ impl QMat {
             }
             return;
         }
-        y.par_iter_mut().enumerate().for_each(|(r, out)| rowdot(r, out));
+        y.par_iter_mut()
+            .enumerate()
+            .for_each(|(r, out)| rowdot(r, out));
     }
 }
 
@@ -479,10 +482,7 @@ impl MoeModel {
         Self::load_with(path, LoadOptions::default())
     }
 
-    pub fn load_with(
-        path: impl AsRef<std::path::Path>,
-        opts: LoadOptions,
-    ) -> io::Result<Self> {
+    pub fn load_with(path: impl AsRef<std::path::Path>, opts: LoadOptions) -> io::Result<Self> {
         let path = path.as_ref();
         let g = GgufFile::open(path)?;
         let cfg = MoeConfig::from_gguf(&g)?;
@@ -506,16 +506,34 @@ impl MoeModel {
             let experts: Vec<Ffn> = match &store {
                 Some(store) => {
                     let gates = stream_experts(
-                        &g, &p("ffn_gate_exps.weight"), ExpertKind::Gate, l, store,
-                        cfg.n_expert, cfg.n_embd, cfg.n_ff_exp,
+                        &g,
+                        &p("ffn_gate_exps.weight"),
+                        ExpertKind::Gate,
+                        l,
+                        store,
+                        cfg.n_expert,
+                        cfg.n_embd,
+                        cfg.n_ff_exp,
                     )?;
                     let ups = stream_experts(
-                        &g, &p("ffn_up_exps.weight"), ExpertKind::Up, l, store,
-                        cfg.n_expert, cfg.n_embd, cfg.n_ff_exp,
+                        &g,
+                        &p("ffn_up_exps.weight"),
+                        ExpertKind::Up,
+                        l,
+                        store,
+                        cfg.n_expert,
+                        cfg.n_embd,
+                        cfg.n_ff_exp,
                     )?;
                     let downs = stream_experts(
-                        &g, &p("ffn_down_exps.weight"), ExpertKind::Down, l, store,
-                        cfg.n_expert, cfg.n_ff_exp, cfg.n_embd,
+                        &g,
+                        &p("ffn_down_exps.weight"),
+                        ExpertKind::Down,
+                        l,
+                        store,
+                        cfg.n_expert,
+                        cfg.n_ff_exp,
+                        cfg.n_embd,
                     )?;
                     gates
                         .into_iter()
@@ -525,9 +543,27 @@ impl MoeModel {
                         .collect()
                 }
                 None => {
-                    let gates = load_experts(&g, &p("ffn_gate_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
-                    let ups = load_experts(&g, &p("ffn_up_exps.weight"), cfg.n_expert, cfg.n_embd, cfg.n_ff_exp)?;
-                    let downs = load_experts(&g, &p("ffn_down_exps.weight"), cfg.n_expert, cfg.n_ff_exp, cfg.n_embd)?;
+                    let gates = load_experts(
+                        &g,
+                        &p("ffn_gate_exps.weight"),
+                        cfg.n_expert,
+                        cfg.n_embd,
+                        cfg.n_ff_exp,
+                    )?;
+                    let ups = load_experts(
+                        &g,
+                        &p("ffn_up_exps.weight"),
+                        cfg.n_expert,
+                        cfg.n_embd,
+                        cfg.n_ff_exp,
+                    )?;
+                    let downs = load_experts(
+                        &g,
+                        &p("ffn_down_exps.weight"),
+                        cfg.n_expert,
+                        cfg.n_ff_exp,
+                        cfg.n_embd,
+                    )?;
                     gates
                         .into_iter()
                         .zip(ups)
@@ -571,7 +607,12 @@ impl MoeModel {
         }
         let kv_dim = cfg.n_head_kv * cfg.head_dim();
         let kv = (0..cfg.n_layer)
-            .map(|_| (vec![0f32; cfg.n_ctx * kv_dim], vec![0f32; cfg.n_ctx * kv_dim]))
+            .map(|_| {
+                (
+                    vec![0f32; cfg.n_ctx * kv_dim],
+                    vec![0f32; cfg.n_ctx * kv_dim],
+                )
+            })
             .collect();
         Ok(Self {
             rope: Rope::new(cfg.head_dim(), cfg.rope_theta),

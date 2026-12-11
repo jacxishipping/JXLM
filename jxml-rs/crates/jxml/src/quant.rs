@@ -106,7 +106,12 @@ impl Q8Vec {
                 }
             }
         }
-        let sum16 = q.chunks_exact(16).map(|c| c.iter().map(|&v| v as i32).sum()).collect();
+        let sum16 = q
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|c| c.iter().map(|&v| v as i32).sum())
+            .collect();
         Self { q, d, sum16 }
     }
 }
@@ -150,11 +155,7 @@ unsafe fn dot_q4_0_q8_avx2(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
         // reduction then costs one pass per row instead of one per block.
         let scale = dw * x.d[bi];
         corr -= scale * 8.0 * (x.sum16[bi * 2] + x.sum16[bi * 2 + 1]) as f32;
-        acc = _mm256_fmadd_ps(
-            _mm256_set1_ps(scale),
-            _mm256_cvtepi32_ps(s),
-            acc,
-        );
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(s), acc);
     }
     let mut lanes = [0f32; 8];
     _mm256_storeu_ps(lanes.as_mut_ptr(), acc);
@@ -411,7 +412,7 @@ pub fn dot_quant(ty: GgmlType, src: &[u8], x: &[f32], n: usize) -> f32 {
 
 fn dot_q4_0(src: &[u8], x: &[f32], n: usize) -> f32 {
     let mut acc = 0f32;
-    for (bi, xb) in x.chunks_exact(32).enumerate().take(n / 32) {
+    for (bi, xb) in x.as_chunks::<32>().0.iter().enumerate().take(n / 32) {
         let b = &src[bi * 18..];
         let d = f16(u16le(b, 0));
         let qs = &b[2..18];
@@ -428,7 +429,7 @@ fn dot_q4_0(src: &[u8], x: &[f32], n: usize) -> f32 {
 
 fn dot_q8_0(src: &[u8], x: &[f32], n: usize) -> f32 {
     let mut acc = 0f32;
-    for (bi, xb) in x.chunks_exact(32).enumerate().take(n / 32) {
+    for (bi, xb) in x.as_chunks::<32>().0.iter().enumerate().take(n / 32) {
         let b = &src[bi * 34..];
         let d = f16(u16le(b, 0));
         let qs = &b[2..34];
@@ -580,7 +581,7 @@ fn deq_q2_k(src: &[u8], dst: &mut [f32]) {
         let qs = &b[16..80];
         let d = f16(u16le(b, 80));
         let dmin = f16(u16le(b, 82));
-        for i in 0..BS {
+        for (i, o) in out.iter_mut().enumerate().take(BS) {
             // 32-value sub-blocks of 2 bits, packed low bits first
             let c = i >> 7;
             let sh = (i >> 5) & 3;
@@ -590,7 +591,7 @@ fn deq_q2_k(src: &[u8], dst: &mut [f32]) {
             let g = i >> 4;
             let s = (scales[g] & 0x0f) as f32;
             let m = (scales[g] >> 4) as f32;
-            out[i] = d * s * q as f32 - dmin * m;
+            *o = d * s * q as f32 - dmin * m;
         }
     }
 }
@@ -611,11 +612,7 @@ fn deq_q3_k(src: &[u8], dst: &mut [f32]) {
             let hb = (hm[i & 31] >> (i >> 5)) & 1;
             // 6-bit scale, offset by 32; the high bit is inverted in the mask
             let g = i >> 4;
-            let lo = if g < 8 {
-                sc[g] & 0x0f
-            } else {
-                sc[g - 8] >> 4
-            };
+            let lo = if g < 8 { sc[g] & 0x0f } else { sc[g - 8] >> 4 };
             let hi = (sc[8 + (g & 3)] >> (2 * (g >> 2))) & 3;
             let s = ((lo | (hi << 4)) as i32 - 32) as f32;
             out[i] = d * s * (ql as i32 - (((hb ^ 1) as i32) << 2)) as f32;
@@ -681,8 +678,8 @@ mod tests {
         }
         let mut dst = [0f32; 32];
         dequantize(GgmlType::Q8_0, &src, &mut dst);
-        for j in 0..32 {
-            assert_eq!(dst[j], 0.5 * j as f32);
+        for (j, &v) in dst.iter().enumerate() {
+            assert_eq!(v, 0.5 * j as f32);
         }
     }
 
@@ -784,9 +781,9 @@ mod tests {
         let mut src = vec![0u8; 84];
         src[80..82].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
         src[82..84].copy_from_slice(&0x3800u16.to_le_bytes()); // dmin = 0.5
-        // sub-block g: scale g % 16, min 1
-        for g in 0..16 {
-            src[g] = ((g as u8) & 0x0f) | (1 << 4);
+                                                               // sub-block g: scale g % 16, min 1
+        for (g, b) in src.iter_mut().enumerate().take(16) {
+            *b = ((g as u8) & 0x0f) | (1 << 4);
         }
         // every 2-bit quant: the low bits of the byte index
         for i in 0..64 {
@@ -809,7 +806,7 @@ mod tests {
         // 6-bit scales stored offset by 32, with an inverted high-bit mask.
         let mut src = vec![0u8; 110];
         src[108..110].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
-        // scales: low nibbles in bytes 0..8, high nibbles 8..12, high 2 bits 96..104
+                                                                 // scales: low nibbles in bytes 0..8, high nibbles 8..12, high 2 bits 96..104
         for g in 0..16 {
             let s = (g as i32 + 1) as u8; // 1..16
             let v = s + 32;
@@ -823,15 +820,13 @@ mod tests {
             src[104 + (g & 3)] |= hi << (2 * (g >> 2));
         }
         src[0..32].fill(0xff); // every high bit set -> no -4 offset
-        for i in 32..96 {
-            src[i] = 0x55; // quants 1,1,1,1
-        }
+        src[32..96].fill(0x55); // quants 1,1,1,1
         let mut dst = [0f32; 256];
         dequantize(GgmlType::Q3K, &src, &mut dst);
-        for i in 0..256 {
+        for (i, &v) in dst.iter().enumerate() {
             let g = i >> 4;
             let expect = (g as f32 + 1.0) * 1.0;
-            assert_eq!(dst[i], expect, "index {i}");
+            assert_eq!(v, expect, "index {i}");
         }
         // Clearing a mask bit subtracts 4 from the quant of the 16 values that
         // share that hmask byte and bit.
@@ -848,12 +843,10 @@ mod tests {
         let mut src = vec![0u8; 176];
         src[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
         src[2..4].copy_from_slice(&0x3c00u16.to_le_bytes()); // dmin = 1
-        for i in 4..12 {
-            src[i] = 0; // every scale = 0
-        }
+        src[4..12].fill(0); // every scale = 0
         src[4] = 1; // sub-block 0 scale = 1
         src[8] = 2; // sub-block 0 min = 2
-        // sub-block 0 quants: low nibble 3 from qs, high bit 1 from qh bit 0
+                    // sub-block 0 quants: low nibble 3 from qs, high bit 1 from qh bit 0
         src[48] = 0x03;
         src[16] = 0x01;
         let mut dst = [0f32; 256];
@@ -871,8 +864,8 @@ mod tests {
         }
         let mut dst = [0f32; 256];
         dequantize(GgmlType::Q8K, &src, &mut dst);
-        for i in 0..256 {
-            assert_eq!(dst[i], 0.5 * (i as i8) as f32);
+        for (i, &v) in dst.iter().enumerate() {
+            assert_eq!(v, 0.5 * (i as i8) as f32);
         }
     }
 
@@ -927,12 +920,8 @@ mod tests {
         // d = 1, dmin = 0, every scale = 1, all quants 1 -> every weight is 1.
         let mut src = vec![0u8; 144];
         src[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
-        for i in 4..16 {
-            src[i] = 1;
-        }
-        for i in 16..144 {
-            src[i] = 0x11;
-        }
+        src[4..16].fill(1);
+        src[16..144].fill(0x11);
         let mut dst = [0f32; 256];
         dequantize(GgmlType::Q4K, &src, &mut dst);
         for v in dst.iter() {
@@ -951,9 +940,7 @@ mod tests {
         // d = 1, dmin = 0: the output is the sub-block scale, including the 2
         // high bits packed into the low scale bytes (s[g-4] for g >= 4).
         src[2..4].copy_from_slice(&[0, 0]);
-        for i in 4..16 {
-            src[i] = 0;
-        }
+        src[4..16].fill(0);
         src[12] = 0x05; // g=4 low nibble
         src[4] = 0x40; // g=4 high bits: (0x40 >> 2) & 0x30 = 16
         dequantize(GgmlType::Q4K, &src, &mut dst);
@@ -970,69 +957,69 @@ mod tests {
     }
 }
 
-    #[test]
-    #[ignore = "micro-benchmark, run with --ignored --nocapture"]
-    fn bench_int8_vs_f32_dot() {
-        use std::time::Instant;
-        let mut pseudo = 0x1234_5678u32;
-        let mut rand_byte = move || {
-            pseudo ^= pseudo << 13;
-            pseudo ^= pseudo >> 17;
-            pseudo ^= pseudo << 5;
-            (pseudo & 0xff) as u8
+#[test]
+#[ignore = "micro-benchmark, run with --ignored --nocapture"]
+fn bench_int8_vs_f32_dot() {
+    use std::time::Instant;
+    let mut pseudo = 0x1234_5678u32;
+    let mut rand_byte = move || {
+        pseudo ^= pseudo << 13;
+        pseudo ^= pseudo >> 17;
+        pseudo ^= pseudo << 5;
+        (pseudo & 0xff) as u8
+    };
+    for ty in [
+        GgmlType::Q4_0,
+        GgmlType::Q6K,
+        GgmlType::Q2K,
+        GgmlType::Q3K,
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+    ] {
+        let n = 4096;
+        let bytes = ty.row_bytes(n);
+        let mut src: Vec<u8> = (0..bytes).map(|_| rand_byte()).collect();
+        let (bsz, doffs) = match ty {
+            GgmlType::Q4_0 => (18, vec![0]),
+            GgmlType::Q6K => (210, vec![208]),
+            GgmlType::Q2K => (84, vec![80, 82]),
+            GgmlType::Q3K => (110, vec![108]),
+            GgmlType::Q4K => (144, vec![0, 2]),
+            GgmlType::Q5K => (176, vec![0, 2]),
+            _ => unreachable!(),
         };
-        for ty in [
-            GgmlType::Q4_0,
-            GgmlType::Q6K,
-            GgmlType::Q2K,
-            GgmlType::Q3K,
-            GgmlType::Q4K,
-            GgmlType::Q5K,
-        ] {
-            let n = 4096;
-            let bytes = ty.row_bytes(n);
-            let mut src: Vec<u8> = (0..bytes).map(|_| rand_byte()).collect();
-            let (bsz, doffs) = match ty {
-                GgmlType::Q4_0 => (18, vec![0]),
-                GgmlType::Q6K => (210, vec![208]),
-                GgmlType::Q2K => (84, vec![80, 82]),
-                GgmlType::Q3K => (110, vec![108]),
-                GgmlType::Q4K => (144, vec![0, 2]),
-                GgmlType::Q5K => (176, vec![0, 2]),
+        for blk in src.chunks_exact_mut(bsz) {
+            for &doff in &doffs {
+                blk[doff..doff + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+            }
+        }
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let xq = Q8Vec::new(&x);
+        let mut w = vec![0f32; n];
+        dequantize(ty, &src, &mut w);
+        let iters = 2000;
+        let t0 = Instant::now();
+        let mut acc = 0f32;
+        for _ in 0..iters {
+            acc += dot_quant(ty, &src, &x, n);
+        }
+        let f32ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            acc += match ty {
+                GgmlType::Q4_0 => dot_q4_0_q8(&src, &xq, n),
+                GgmlType::Q6K => dot_q6_k_q8(&src, &xq, n),
+                GgmlType::Q2K => dot_q2_k_q8(&src, &xq, n),
+                GgmlType::Q3K => dot_q3_k_q8(&src, &xq, n),
+                GgmlType::Q4K => dot_q4_k_q8(&src, &xq, n),
+                GgmlType::Q5K => dot_q5_k_q8(&src, &xq, n),
                 _ => unreachable!(),
             };
-            for blk in src.chunks_exact_mut(bsz) {
-                for &doff in &doffs {
-                    blk[doff..doff + 2].copy_from_slice(&0x3000u16.to_le_bytes());
-                }
-            }
-            let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin()).collect();
-            let xq = Q8Vec::new(&x);
-            let mut w = vec![0f32; n];
-            dequantize(ty, &src, &mut w);
-            let iters = 2000;
-            let t0 = Instant::now();
-            let mut acc = 0f32;
-            for _ in 0..iters {
-                acc += dot_quant(ty, &src, &x, n);
-            }
-            let f32ns = t0.elapsed().as_nanos() as f64 / iters as f64;
-            let t1 = Instant::now();
-            for _ in 0..iters {
-                acc += match ty {
-                    GgmlType::Q4_0 => dot_q4_0_q8(&src, &xq, n),
-                    GgmlType::Q6K => dot_q6_k_q8(&src, &xq, n),
-                    GgmlType::Q2K => dot_q2_k_q8(&src, &xq, n),
-                    GgmlType::Q3K => dot_q3_k_q8(&src, &xq, n),
-                    GgmlType::Q4K => dot_q4_k_q8(&src, &xq, n),
-                    GgmlType::Q5K => dot_q5_k_q8(&src, &xq, n),
-                    _ => unreachable!(),
-                };
-            }
-            let i8ns = t1.elapsed().as_nanos() as f64 / iters as f64;
-            println!(
-                "{ty:?}: f32 {f32ns:.0} ns, int8 {i8ns:.0} ns, speedup {:.2}x (acc {acc})",
-                f32ns / i8ns
-            );
         }
+        let i8ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+        println!(
+            "{ty:?}: f32 {f32ns:.0} ns, int8 {i8ns:.0} ns, speedup {:.2}x (acc {acc})",
+            f32ns / i8ns
+        );
     }
+}

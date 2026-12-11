@@ -62,7 +62,10 @@ pub fn sample(logits: &[f32], params: &SampleParams, rng: &mut Rng) -> u32 {
         idx.truncate(params.top_k.min(idx.len()));
     }
 
-    let mut probs: Vec<f32> = idx.iter().map(|&i| logits[i] / params.temperature).collect();
+    let mut probs: Vec<f32> = idx
+        .iter()
+        .map(|&i| logits[i] / params.temperature)
+        .collect();
     softmax(&mut probs);
 
     if params.top_p < 1.0 {

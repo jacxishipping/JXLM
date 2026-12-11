@@ -1,0 +1,103 @@
+# JXML
+
+A Mixture-of-Experts inference engine in Rust, ported from
+[JustVugg/colibri](https://github.com/JustVugg/colibri)'s C/CUDA core.
+
+It loads GGUF weights, runs sparse expert routing on the CPU, and generates
+text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
+
+## Status
+
+| Area | State |
+| --- | --- |
+| GGUF parsing | done |
+| Quantized types | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K` |
+| Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
+| Sparse expert inference | done, with optional expert streaming from disk |
+| Tokenizer / sampler | done |
+| Architectures | OLMoE |
+| Batched prefill | not yet |
+| GPU backends | not yet |
+
+Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
+8-core CPU.
+
+## Building
+
+```sh
+cd jxml-rs
+cargo build --release
+```
+
+The release profile enables thin LTO and, through `.cargo/config.toml`,
+`target-cpu=native`, so build on the machine you intend to run on.
+
+## Running
+
+```sh
+jxml <model.gguf> [options]
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-p`, `--prompt <TEXT>` | prompt to continue |
+| `--temp <F>` | sampling temperature, `0` = greedy (default `0.8`) |
+| `--top-k <N>` | keep the N best tokens, `0` = all (default `40`) |
+| `--top-p <F>` | nucleus sampling threshold (default `0.9`) |
+| `-n`, `--max-tokens <N>` | tokens to generate (default `256`) |
+| `--seed <N>` | sampling seed |
+| `--expert-cache <MB>` | stream experts from disk through an MB-sized LRU cache instead of keeping them all resident |
+| `--info` | print the GGUF metadata and tensor list, then exit |
+
+`--expert-cache` trades speed for memory: it is how a model larger than RAM
+still runs.
+
+Example:
+
+```sh
+jxml models/OLMoE-1B-7B-0125-Instruct-Q4_0.gguf -p "The capital of France is" -n 40 --seed 1
+```
+
+## Testing
+
+```sh
+cd jxml-rs
+cargo test --release
+```
+
+The suite covers GGUF parsing, tokenizer round-trips, sampling, every
+dequantizer and every fused dot. Two kinds of check deserve a note:
+
+- **Differential tests against the upstream C.** `src/quant_ref_data.rs` holds
+  golden block bytes and the f32 values the original C code produces for them,
+  so a dequantizer that drifts from the reference fails immediately.
+- **Fused vs. dequantized dots.** Each int8 path is compared against
+  dequantize-then-`f32` dot on the same random blocks, which is what catches
+  block-index and zero-point mistakes.
+
+There is also an ignored micro-benchmark comparing the fused int8 dots with the
+f32 fallback:
+
+```sh
+cargo test --release -p jxml bench_int8_vs_f32_dot -- --ignored --nocapture
+```
+
+## Layout
+
+```
+jxml-rs/
+  crates/jxml/
+    src/
+      gguf.rs          GGUF container parsing
+      quant.rs         block formats, dequantizers, fused dots, kernel tests
+      quant_ref_data.rs golden data from the upstream C (test only)
+      model.rs         tensors, MoE routing, attention, forward pass
+      expert_store.rs  expert streaming with an LRU cache
+      tokenizer.rs     BPE tokenizer
+      sample.rs        sampler and RNG
+      main.rs          CLI
+```
+
+## License
+
+Apache-2.0.

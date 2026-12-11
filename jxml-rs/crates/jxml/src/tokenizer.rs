@@ -17,9 +17,18 @@ pub enum DecoderType {
     ByteLevel,
     Sequence,
     Fuse,
-    Strip { content: char, left: u32, right: u32 },
-    Replace { pattern: String, content: String },
-    WordPiece { prefix: String },
+    Strip {
+        content: char,
+        left: u32,
+        right: u32,
+    },
+    Replace {
+        pattern: String,
+        content: String,
+    },
+    WordPiece {
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +187,7 @@ impl Tokenizer {
             let mut best: Option<(usize, u32, u32)> = None; // (pos, rank, merged)
             for i in 0..symbols.len().saturating_sub(1) {
                 if let Some(&(rank, merged)) = self.merges.get(&(symbols[i], symbols[i + 1])) {
-                    if best.map_or(true, |(_, br, _)| rank < br) {
+                    if best.is_none_or(|(_, br, _)| rank < br) {
                         best = Some((i, rank, merged));
                     }
                 }
@@ -203,7 +212,7 @@ impl Tokenizer {
             let mut earliest: Option<(usize, &str, u32)> = None;
             for (s, &id) in &self.special_ids {
                 if let Some(pos) = rest.find(s.as_str()) {
-                    if earliest.map_or(true, |(p, _, _)| pos < p) {
+                    if earliest.is_none_or(|(p, _, _)| pos < p) {
                         earliest = Some((pos, s.as_str(), id));
                     }
                 }

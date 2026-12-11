@@ -241,7 +241,10 @@ fn read_string<R: Read>(r: &mut R) -> io::Result<String> {
     let len = u64::from_le_bytes(len);
     // Guard against garbage lengths in a corrupt/hostile file.
     if len > 1 << 30 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "string too long"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "string too long",
+        ));
     }
     let mut buf = vec![0u8; len as usize];
     r.read_exact(&mut buf)?;
@@ -353,7 +356,10 @@ impl GgufFile {
             r.read_exact(&mut nb)?;
             let ty = u32::from_le_bytes(nb);
             let ggml_type = GgmlType::from_u32(ty).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("unknown ggml type {ty}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unknown ggml type {ty}"),
+                )
             })?;
             r.read_exact(&mut n)?;
             let offset = u64::from_le_bytes(n);

@@ -49,19 +49,21 @@ impl Args {
         while let Some(arg) = it.next() {
             macro_rules! value {
                 () => {
-                    it.next()
-                        .ok_or_else(|| format!("{arg} needs a value"))?
+                    it.next().ok_or_else(|| format!("{arg} needs a value"))?
                 };
             }
             match arg.as_str() {
                 "-m" | "--model" => a.model = value!(),
                 "-p" | "--prompt" => a.prompt = value!(),
                 "--temp" | "--temperature" => {
-                    a.params.temperature =
-                        value!().parse().map_err(|e| format!("--temp: {e}"))?
+                    a.params.temperature = value!().parse().map_err(|e| format!("--temp: {e}"))?
                 }
-                "--top-k" => a.params.top_k = value!().parse().map_err(|e| format!("--top-k: {e}"))?,
-                "--top-p" => a.params.top_p = value!().parse().map_err(|e| format!("--top-p: {e}"))?,
+                "--top-k" => {
+                    a.params.top_k = value!().parse().map_err(|e| format!("--top-k: {e}"))?
+                }
+                "--top-p" => {
+                    a.params.top_p = value!().parse().map_err(|e| format!("--top-p: {e}"))?
+                }
                 "-n" | "--max-tokens" => {
                     a.max_tokens = value!().parse().map_err(|e| format!("--max-tokens: {e}"))?
                 }
@@ -108,7 +110,14 @@ fn load_tokenizer(g: &GgufFile) -> io::Result<Tokenizer> {
                 .filter_map(|m| m.as_str())
                 // GGUF stores each merge as "left right"; byte-level pieces
                 // never contain a literal space, so the first one separates.
-                .filter_map(|s| s.find(' ').map(|p| (s[..p].as_bytes().to_vec(), s[p + 1..].as_bytes().to_vec())))
+                .filter_map(|s| {
+                    // The split point is a char boundary (an ASCII space), so
+                    // split_at is safe where slicing is flagged by clippy.
+                    s.find(' ').map(|p| {
+                        let (l, r) = s.split_at(p);
+                        (l.as_bytes().to_vec(), r.as_bytes()[1..].to_vec())
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -151,7 +160,13 @@ fn print_info(g: &GgufFile) {
     }
     println!("\n{} tensors", g.tensors.len());
     for t in &g.tensors {
-        println!("  {:<36} {:?} {:?} {} B", t.name, t.ggml_type, t.dims, t.nbytes());
+        println!(
+            "  {:<36} {:?} {:?} {} B",
+            t.name,
+            t.ggml_type,
+            t.dims,
+            t.nbytes()
+        );
     }
 }
 
