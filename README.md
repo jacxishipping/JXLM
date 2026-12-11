@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE |
+| Architectures | OLMoE (validated on real weights), Qwen3 / Qwen3-MoE (dense and MoE paths, tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -47,10 +47,16 @@ jxml <model.gguf> [options]
 | `-n`, `--max-tokens <N>` | tokens to generate (default `256`) |
 | `--seed <N>` | sampling seed |
 | `--expert-cache <MB>` | stream experts from disk through an MB-sized LRU cache instead of keeping them all resident |
+| `--rope-layout <L>` | rope pairing: `auto` (per architecture), `half` or `interleaved` |
 | `--info` | print the GGUF metadata and tensor list, then exit |
 
 `--expert-cache` trades speed for memory: it is how a model larger than RAM
 still runs.
+
+`--rope-layout` exists because GGUFs disagree on how rope pairs the
+dimensions inside a head. `auto` picks the layout each architecture is known
+to need (half-split for OLMoE, interleaved for the Llama/Qwen family); override
+it if a model's output looks scrambled.
 
 Example:
 

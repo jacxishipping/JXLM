@@ -1,7 +1,7 @@
 //! `jxml`: load an OLMoE GGUF and generate text with it.
 
 use jxml::gguf::{GgufFile, MetaValue};
-use jxml::model::{LoadOptions, MoeModel};
+use jxml::model::{LoadOptions, MoeModel, RopeLayout};
 use jxml::sample::{sample, Rng, SampleParams};
 use jxml::tokenizer::{BpeConfig, Tokenizer};
 use std::io::{self, Write};
@@ -21,6 +21,8 @@ options:
       --seed <N>         sampling seed (default 0x5eed)
       --expert-cache <MB>  stream experts from disk through an MB-sized cache
                            instead of keeping them all resident
+      --rope-layout <L>  rope pairing: auto (architecture default), half or
+                           interleaved
       --info             print the GGUF's metadata and tensors, then exit
   -h, --help             show this help";
 
@@ -31,6 +33,7 @@ struct Args {
     max_tokens: usize,
     seed: u64,
     expert_cache_mb: Option<usize>,
+    rope_layout: Option<RopeLayout>,
     info: bool,
 }
 
@@ -43,6 +46,7 @@ impl Args {
             max_tokens: 256,
             seed: 0x5eed,
             expert_cache_mb: None,
+            rope_layout: None,
             info: false,
         };
         let mut it = std::env::args().skip(1);
@@ -74,6 +78,14 @@ impl Args {
                             .parse()
                             .map_err(|e| format!("--expert-cache: {e}"))?,
                     )
+                }
+                "--rope-layout" => {
+                    a.rope_layout = match value!().as_str() {
+                        "auto" => None,
+                        "half" => Some(RopeLayout::HalfSplit),
+                        "interleaved" => Some(RopeLayout::Interleaved),
+                        other => return Err(format!("--rope-layout: unknown value {other}")),
+                    }
                 }
                 "--info" => a.info = true,
                 "-h" | "--help" => {
@@ -187,6 +199,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let t0 = Instant::now();
     let opts = LoadOptions {
         expert_cache_mb: args.expert_cache_mb,
+        rope_layout: args.rope_layout,
     };
     let mut model = MoeModel::load_with(&args.model, opts)?;
     let c = &model.cfg;

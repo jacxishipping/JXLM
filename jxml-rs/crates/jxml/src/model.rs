@@ -23,13 +23,20 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct MoeConfig {
+    /// `general.architecture` of the GGUF ("olmoe", "qwen3", ...)
+    pub arch: String,
     pub n_embd: usize,
     pub n_layer: usize,
     pub n_head: usize,
     pub n_head_kv: usize,
+    /// attention head width; not always `n_embd / n_head` (Qwen3 uses 128)
+    pub head_dim: usize,
+    /// number of experts per layer; 0 in a dense model
     pub n_expert: usize,
     pub n_expert_used: usize,
+    /// expert FFN width (MoE layers)
     pub n_ff_exp: usize,
+    /// dense/shared FFN width (`feed_forward_length`)
     pub n_ff_shared: usize,
     pub vocab_size: usize,
     pub n_ctx: usize,
@@ -40,9 +47,32 @@ pub struct MoeConfig {
     pub norm_topk: bool,
 }
 
+/// Architectures whose GGUF layout this engine knows how to read.
+///
+/// All of them follow the llama.cpp tensor naming (`blk.N.attn_q.weight`,
+/// `blk.N.ffn_gate_exps.weight`, ...), so the loader is shared and only the
+/// per-architecture details differ.
+const SUPPORTED_ARCHS: &[&str] = &["olmoe", "qwen3", "qwen3moe"];
+
 impl MoeConfig {
     pub fn head_dim(&self) -> usize {
-        self.n_embd / self.n_head
+        self.head_dim
+    }
+
+    /// True when the layers route through experts.
+    pub fn is_moe(&self) -> bool {
+        self.n_expert > 0
+    }
+
+    /// Rope pairing convention of an architecture's GGUF.
+    ///
+    /// The Llama-style converters permute q/k rows, which makes ggml's
+    /// interleaved rope the right one; OLMoE GGUFs keep the HF layout.
+    pub fn rope_layout(arch: &str) -> RopeLayout {
+        match arch {
+            "olmoe" => RopeLayout::HalfSplit,
+            _ => RopeLayout::Interleaved,
+        }
     }
 
     pub fn from_gguf(g: &GgufFile) -> io::Result<Self> {
@@ -59,25 +89,31 @@ impl MoeConfig {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if arch != "olmoe" {
+        if !SUPPORTED_ARCHS.contains(&arch.as_str()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("expected architecture 'olmoe', got '{arch}'"),
+                format!(
+                    "unsupported architecture '{arch}' (supported: {})",
+                    SUPPORTED_ARCHS.join(", ")
+                ),
             ));
         }
         let p = |k: &str| format!("{arch}.{k}");
         let n_embd = get_u(&p("embedding_length"))?;
         let n_head = get_u(&p("attention.head_count"))?;
+        let n_expert = get_u(&p("expert_count")).unwrap_or(0);
+        let n_ff = get_u(&p("feed_forward_length"))?;
         Ok(Self {
+            arch: arch.clone(),
             n_embd,
             n_layer: get_u(&p("block_count"))?,
             n_head,
             n_head_kv: get_u(&p("attention.head_count_kv")).unwrap_or(n_head),
-            n_expert: get_u(&p("expert_count"))?,
-            n_expert_used: get_u(&p("expert_used_count"))?,
-            n_ff_exp: get_u(&p("expert_feed_forward_length"))
-                .or_else(|_| get_u(&p("feed_forward_length")))?,
-            n_ff_shared: get_u(&p("feed_forward_length"))?,
+            head_dim: get_u(&p("attention.key_length")).unwrap_or(n_embd / n_head),
+            n_expert,
+            n_expert_used: get_u(&p("expert_used_count")).unwrap_or(0),
+            n_ff_exp: get_u(&p("expert_feed_forward_length")).unwrap_or(n_ff),
+            n_ff_shared: n_ff,
             vocab_size: g
                 .get_meta("tokenizer.ggml.tokens")
                 .and_then(|v| v.as_array())
@@ -280,6 +316,23 @@ pub fn rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(w).map(|(&v, &g)| v * scale * g).collect()
 }
 
+/// Apply an optional q/k RMS-norm weight in place, before rope.
+///
+/// `x` is [n_head, head_dim]. A weight of one head's width is shared by every
+/// head (Qwen3); one covering the whole vector normalizes it at once (OLMoE).
+pub fn qk_norm(x: &mut [f32], w: &[f32], n_head: usize, eps: f32) {
+    let hd = x.len() / n_head;
+    if w.len() == hd {
+        for h in 0..n_head {
+            let n = rmsnorm(&x[h * hd..(h + 1) * hd], w, eps);
+            x[h * hd..(h + 1) * hd].copy_from_slice(&n);
+        }
+    } else {
+        let n = rmsnorm(x, w, eps);
+        x.copy_from_slice(&n);
+    }
+}
+
 pub fn softmax(x: &mut [f32]) {
     let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0f32;
@@ -298,24 +351,37 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// How rope pairs up the dimensions inside a head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeLayout {
+    /// Rotate (i, i + dim/2): HF `rotate_half`, used by OLMoE and the other
+    /// GGUFs whose q/k rows are stored unpermuted.
+    HalfSplit,
+    /// Rotate (2i, 2i+1): ggml's "normal" rope, used by the Llama/Qwen-style
+    /// GGUFs whose converter permuted q/k to interleave the halves.
+    Interleaved,
+}
+
 /// Rotary position embedding tables.
 pub struct Rope {
     dim: usize,
     inv_freq: Vec<f32>,
+    layout: RopeLayout,
 }
 
 impl Rope {
-    pub fn new(dim: usize, theta: f32) -> Self {
+    pub fn new(dim: usize, theta: f32, layout: RopeLayout) -> Self {
         let inv_freq = (0..dim / 2)
             .map(|i| 1.0 / theta.powf((2 * i) as f32 / dim as f32))
             .collect();
-        Self { dim, inv_freq }
+        Self {
+            dim,
+            inv_freq,
+            layout,
+        }
     }
 
     /// Apply rope in place to `x` [n_head, dim] at position `pos`.
-    ///
-    /// Rotates the pair (i, i + dim/2) of each head, the layout OLMoE was
-    /// trained with (HF `rotate_half`, as in upstream `rope_head`).
     pub fn apply(&self, x: &mut [f32], n_head: usize, pos: usize) {
         let d = self.dim;
         let h2 = d / 2;
@@ -323,10 +389,14 @@ impl Rope {
             let base = h * d;
             for i in 0..h2 {
                 let (s, c) = (self.inv_freq[i] * pos as f32).sin_cos();
-                let a = x[base + i];
-                let b = x[base + i + h2];
-                x[base + i] = a * c - b * s;
-                x[base + i + h2] = b * c + a * s;
+                let (lo, hi) = match self.layout {
+                    RopeLayout::HalfSplit => (base + i, base + i + h2),
+                    RopeLayout::Interleaved => (base + 2 * i, base + 2 * i + 1),
+                };
+                let a = x[lo];
+                let b = x[hi];
+                x[lo] = a * c - b * s;
+                x[hi] = b * c + a * s;
             }
         }
     }
@@ -401,14 +471,23 @@ pub struct Layer {
     pub wk: QMat,
     pub wv: QMat,
     pub wo: QMat,
-    /// per-layer q/k RMS-norm weights, applied before rope (optional)
+    /// attention biases (Qwen3 has them, OLMoE does not)
+    pub q_bias: Option<Vec<f32>>,
+    pub k_bias: Option<Vec<f32>>,
+    pub v_bias: Option<Vec<f32>>,
+    /// per-layer q/k RMS-norm weights, applied before rope (optional).
+    /// Length `head_dim` normalizes each head, length `n_embd`/`kv_dim`
+    /// the whole vector (OLMoE).
     pub q_norm: Option<Vec<f32>>,
     pub k_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
-    pub router: QMat,
+    /// router of a MoE layer (absent in a dense layer)
+    pub router: Option<QMat>,
     pub experts: Vec<Ffn>,
     /// shared expert FFN (absent in models without one)
     pub shared: Option<Ffn>,
+    /// plain FFN of a dense layer (absent in a MoE layer)
+    pub dense: Option<Ffn>,
 }
 
 pub struct MoeModel {
@@ -432,6 +511,8 @@ pub struct LoadOptions {
     /// MiB of expert planes to cache when streaming them from disk.
     /// `None` keeps every expert resident.
     pub expert_cache_mb: Option<usize>,
+    /// Rope pairing convention; `None` uses the architecture's default.
+    pub rope_layout: Option<RopeLayout>,
 }
 
 fn load_tensor_f32(g: &GgufFile, name: &str) -> io::Result<(Vec<u64>, Vec<f32>)> {
@@ -578,77 +659,81 @@ impl MoeModel {
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
             let p = |n: &str| format!("blk.{l}.{n}");
-            let experts: Vec<Ffn> = match &store {
-                Some(store) => {
-                    let gates = stream_experts(
-                        &g,
-                        &p("ffn_gate_exps.weight"),
-                        ExpertKind::Gate,
-                        l,
-                        store,
-                        cfg.n_expert,
-                        cfg.n_embd,
-                        cfg.n_ff_exp,
-                    )?;
-                    let ups = stream_experts(
-                        &g,
-                        &p("ffn_up_exps.weight"),
-                        ExpertKind::Up,
-                        l,
-                        store,
-                        cfg.n_expert,
-                        cfg.n_embd,
-                        cfg.n_ff_exp,
-                    )?;
-                    let downs = stream_experts(
-                        &g,
-                        &p("ffn_down_exps.weight"),
-                        ExpertKind::Down,
-                        l,
-                        store,
-                        cfg.n_expert,
-                        cfg.n_ff_exp,
-                        cfg.n_embd,
-                    )?;
-                    gates
-                        .into_iter()
-                        .zip(ups)
-                        .zip(downs)
-                        .map(|((gate, up), down)| Ffn { gate, up, down })
-                        .collect()
-                }
-                None => {
-                    let gates = load_experts(
-                        &g,
-                        &p("ffn_gate_exps.weight"),
-                        cfg.n_expert,
-                        cfg.n_embd,
-                        cfg.n_ff_exp,
-                    )?;
-                    let ups = load_experts(
-                        &g,
-                        &p("ffn_up_exps.weight"),
-                        cfg.n_expert,
-                        cfg.n_embd,
-                        cfg.n_ff_exp,
-                    )?;
-                    let downs = load_experts(
-                        &g,
-                        &p("ffn_down_exps.weight"),
-                        cfg.n_expert,
-                        cfg.n_ff_exp,
-                        cfg.n_embd,
-                    )?;
-                    gates
-                        .into_iter()
-                        .zip(ups)
-                        .zip(downs)
-                        .map(|((gate, up), down)| Ffn {
-                            gate: Weights::Resident(gate),
-                            up: Weights::Resident(up),
-                            down: Weights::Resident(down),
-                        })
-                        .collect()
+            let experts: Vec<Ffn> = if !cfg.is_moe() {
+                Vec::new()
+            } else {
+                match &store {
+                    Some(store) => {
+                        let gates = stream_experts(
+                            &g,
+                            &p("ffn_gate_exps.weight"),
+                            ExpertKind::Gate,
+                            l,
+                            store,
+                            cfg.n_expert,
+                            cfg.n_embd,
+                            cfg.n_ff_exp,
+                        )?;
+                        let ups = stream_experts(
+                            &g,
+                            &p("ffn_up_exps.weight"),
+                            ExpertKind::Up,
+                            l,
+                            store,
+                            cfg.n_expert,
+                            cfg.n_embd,
+                            cfg.n_ff_exp,
+                        )?;
+                        let downs = stream_experts(
+                            &g,
+                            &p("ffn_down_exps.weight"),
+                            ExpertKind::Down,
+                            l,
+                            store,
+                            cfg.n_expert,
+                            cfg.n_ff_exp,
+                            cfg.n_embd,
+                        )?;
+                        gates
+                            .into_iter()
+                            .zip(ups)
+                            .zip(downs)
+                            .map(|((gate, up), down)| Ffn { gate, up, down })
+                            .collect()
+                    }
+                    None => {
+                        let gates = load_experts(
+                            &g,
+                            &p("ffn_gate_exps.weight"),
+                            cfg.n_expert,
+                            cfg.n_embd,
+                            cfg.n_ff_exp,
+                        )?;
+                        let ups = load_experts(
+                            &g,
+                            &p("ffn_up_exps.weight"),
+                            cfg.n_expert,
+                            cfg.n_embd,
+                            cfg.n_ff_exp,
+                        )?;
+                        let downs = load_experts(
+                            &g,
+                            &p("ffn_down_exps.weight"),
+                            cfg.n_expert,
+                            cfg.n_ff_exp,
+                            cfg.n_embd,
+                        )?;
+                        gates
+                            .into_iter()
+                            .zip(ups)
+                            .zip(downs)
+                            .map(|((gate, up), down)| Ffn {
+                                gate: Weights::Resident(gate),
+                                up: Weights::Resident(up),
+                                down: Weights::Resident(down),
+                            })
+                            .collect()
+                    }
                 }
             };
             let optional_vec = |name: &str| -> io::Result<Option<Vec<f32>>> {
@@ -657,7 +742,9 @@ impl MoeModel {
                 }
                 Ok(Some(load_tensor_f32(&g, &p(name))?.1))
             };
-            let shared = if g.tensor(&p("ffn_gate.weight")).is_some() {
+            // `ffn_gate/up/down` is the whole FFN of a dense layer and the
+            // shared expert of a MoE layer.
+            let plain = if g.tensor(&p("ffn_gate.weight")).is_some() {
                 Some(Ffn {
                     gate: Weights::Resident(load_qmat(&g, &p("ffn_gate.weight"))?),
                     up: Weights::Resident(load_qmat(&g, &p("ffn_up.weight"))?),
@@ -666,18 +753,44 @@ impl MoeModel {
             } else {
                 None
             };
+            let (shared, dense) = if cfg.is_moe() {
+                (plain, None)
+            } else {
+                (None, plain)
+            };
+            let router = if g.tensor(&p("ffn_gate_inp.weight")).is_some() {
+                Some(load_qmat(&g, &p("ffn_gate_inp.weight"))?)
+            } else {
+                None
+            };
+            if cfg.is_moe() && router.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("layer {l}: expert_count is set but ffn_gate_inp is missing"),
+                ));
+            }
+            if !cfg.is_moe() && dense.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("layer {l}: neither experts nor a dense FFN"),
+                ));
+            }
             layers.push(Layer {
                 attn_norm: load_tensor_f32(&g, &p("attn_norm.weight"))?.1,
                 wq: load_qmat(&g, &p("attn_q.weight"))?,
                 wk: load_qmat(&g, &p("attn_k.weight"))?,
                 wv: load_qmat(&g, &p("attn_v.weight"))?,
                 wo: load_qmat(&g, &p("attn_output.weight"))?,
+                q_bias: optional_vec("attn_q.bias")?,
+                k_bias: optional_vec("attn_k.bias")?,
+                v_bias: optional_vec("attn_v.bias")?,
                 q_norm: optional_vec("attn_q_norm.weight")?,
                 k_norm: optional_vec("attn_k_norm.weight")?,
                 ffn_norm: load_tensor_f32(&g, &p("ffn_norm.weight"))?.1,
-                router: load_qmat(&g, &p("ffn_gate_inp.weight"))?,
+                router,
                 experts,
                 shared,
+                dense,
             });
         }
         let kv_dim = cfg.n_head_kv * cfg.head_dim();
@@ -689,12 +802,26 @@ impl MoeModel {
                 )
             })
             .collect();
+        let rope_layout = opts
+            .rope_layout
+            .unwrap_or_else(|| MoeConfig::rope_layout(&cfg.arch));
+        // Tied embeddings: the output projection is the token embedding.
+        let output = if g.tensor("output.weight").is_some() {
+            load_qmat(&g, "output.weight")?
+        } else {
+            let data = token_embd
+                .data
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            QMat::new(token_embd.rows, token_embd.cols, GgmlType::F32, data)
+        };
         Ok(Self {
-            rope: Rope::new(cfg.head_dim(), cfg.rope_theta),
+            rope: Rope::new(cfg.head_dim(), cfg.rope_theta, rope_layout),
             token_embd,
             layers,
             output_norm: load_tensor_f32(&g, "output_norm.weight")?.1,
-            output: load_qmat(&g, "output.weight")?,
+            output,
             kv,
             cfg,
             pos: 0,
@@ -763,19 +890,34 @@ impl MoeModel {
             layer.wq.matmul(&h, &mut q, batch);
             layer.wk.matmul(&h, &mut k, batch);
             layer.wv.matmul(&h, &mut v, batch);
+            for b in 0..batch {
+                if let Some(bias) = &layer.q_bias {
+                    for (qi, &bi) in q[b * n_embd..(b + 1) * n_embd].iter_mut().zip(bias) {
+                        *qi += bi;
+                    }
+                }
+                if let Some(bias) = &layer.k_bias {
+                    for (ki, &bi) in k[b * kv_dim..(b + 1) * kv_dim].iter_mut().zip(bias) {
+                        *ki += bi;
+                    }
+                }
+                if let Some(bias) = &layer.v_bias {
+                    for (vi, &bi) in v[b * kv_dim..(b + 1) * kv_dim].iter_mut().zip(bias) {
+                        *vi += bi;
+                    }
+                }
+            }
             // qk-norm over each row, then rope per head at its own position
             for b in 0..batch {
                 let pos = pos0 + b;
                 let qb = &mut q[b * n_embd..(b + 1) * n_embd];
                 if let Some(w) = &layer.q_norm {
-                    let n = rmsnorm(qb, w, cfg.rms_eps);
-                    qb.copy_from_slice(&n);
+                    qk_norm(qb, w, n_head, cfg.rms_eps);
                 }
                 self.rope.apply(qb, n_head, pos);
                 let kb = &mut k[b * kv_dim..(b + 1) * kv_dim];
                 if let Some(w) = &layer.k_norm {
-                    let n = rmsnorm(kb, w, cfg.rms_eps);
-                    kb.copy_from_slice(&n);
+                    qk_norm(kb, w, n_head_kv, cfg.rms_eps);
                 }
                 self.rope.apply(kb, n_head_kv, pos);
             }
@@ -819,7 +961,7 @@ impl MoeModel {
                 x[i] += attn_out[i];
             }
 
-            // --- MoE ---
+            // --- FFN (dense or mixture of experts) ---
             for b in 0..batch {
                 let hb = rmsnorm(
                     &x[b * n_embd..(b + 1) * n_embd],
@@ -828,8 +970,8 @@ impl MoeModel {
                 );
                 h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
             }
-            let mut moe_out = vec![0f32; batch * n_embd];
-            {
+            let mut ffn_out = vec![0f32; batch * n_embd];
+            if let Some(router) = &layer.router {
                 // Route every position, then run each expert once over all the
                 // positions that picked it: one pass over its weights instead
                 // of one per token.
@@ -837,7 +979,7 @@ impl MoeModel {
                 for b in 0..batch {
                     let hb = &h[b * n_embd..(b + 1) * n_embd];
                     let mut logits = vec![0f32; cfg.n_expert];
-                    layer.router.matvec(hb, &mut logits);
+                    router.matvec(hb, &mut logits);
                     softmax(&mut logits);
                     let mut order: Vec<usize> = (0..cfg.n_expert).collect();
                     order.sort_unstable_by(|&a, &c| logits[c].total_cmp(&logits[a]));
@@ -875,7 +1017,7 @@ impl MoeModel {
                 for (e, g) in groups.iter().enumerate() {
                     let ys = &parts[e];
                     for (i, &(b, w)) in g.iter().enumerate() {
-                        let out = &mut moe_out[b * n_embd..(b + 1) * n_embd];
+                        let out = &mut ffn_out[b * n_embd..(b + 1) * n_embd];
                         for j in 0..n_embd {
                             out[j] += w * ys[i * n_embd + j];
                         }
@@ -885,12 +1027,14 @@ impl MoeModel {
                     let mut e_out = vec![0f32; batch * n_embd];
                     shared.forward_batch(&h, &mut e_out, batch)?;
                     for i in 0..batch * n_embd {
-                        moe_out[i] += e_out[i];
+                        ffn_out[i] += e_out[i];
                     }
                 }
+            } else if let Some(dense) = &layer.dense {
+                dense.forward_batch(&h, &mut ffn_out, batch)?;
             }
             for i in 0..batch * n_embd {
-                x[i] += moe_out[i];
+                x[i] += ffn_out[i];
             }
         }
 
@@ -962,10 +1106,12 @@ mod tests {
         let (n_embd, n_head, n_layer, n_expert, n_used, n_ff, vocab, ctx) =
             (64, 4, 2, 4, 2, 32, 48, 32);
         let cfg = MoeConfig {
+            arch: "olmoe".to_string(),
             n_embd,
             n_layer,
             n_head,
             n_head_kv: n_head,
+            head_dim: n_embd / n_head,
             n_expert,
             n_expert_used: n_used,
             n_ff_exp: n_ff,
@@ -1012,10 +1158,14 @@ mod tests {
                         wk: f32_mat(s, n_embd, n_embd, 0.2),
                         wv: f32_mat(s, n_embd, n_embd, 0.2),
                         wo: f32_mat(s, n_embd, n_embd, 0.2),
+                        q_bias: None,
+                        k_bias: None,
+                        v_bias: None,
                         q_norm: None,
                         k_norm: None,
                         ffn_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
-                        router: f32_mat(s, n_expert, n_embd, 0.5),
+                        router: Some(f32_mat(s, n_expert, n_embd, 0.5)),
+                        dense: None,
                         experts: (0..n_expert)
                             .map(|_| Ffn {
                                 gate: Weights::Resident(f32_mat(s, n_ff, n_embd, 0.2)),
@@ -1028,7 +1178,7 @@ mod tests {
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
                 output: f32_mat(s, vocab, n_embd, 0.3),
-                rope: Rope::new(n_embd / n_head, cfg.rope_theta),
+                rope: Rope::new(n_embd / n_head, cfg.rope_theta, RopeLayout::HalfSplit),
                 kv: (0..n_layer)
                     .map(|_| (vec![0.0; ctx * n_embd], vec![0.0; ctx * n_embd]))
                     .collect(),
@@ -1061,6 +1211,392 @@ mod tests {
                     "layer {l} v cache differs: {a} != {b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rope_layouts_pair_the_right_dimensions() {
+        let theta = 10_000.0;
+        let orig = [1.0f32, 2.0, 3.0, 4.0];
+        for layout in [RopeLayout::HalfSplit, RopeLayout::Interleaved] {
+            let rope = Rope::new(4, theta, layout);
+            // position 0 leaves the vector untouched
+            let mut x = orig;
+            rope.apply(&mut x, 1, 0);
+            assert_eq!(x, orig, "{layout:?}");
+            // a rotation preserves the norm of each pair
+            let mut y = orig;
+            rope.apply(&mut y, 1, 7);
+            let pairs = match layout {
+                RopeLayout::HalfSplit => [(0, 2), (1, 3)],
+                RopeLayout::Interleaved => [(0, 1), (2, 3)],
+            };
+            for (i, j) in pairs {
+                let before = orig[i] * orig[i] + orig[j] * orig[j];
+                let after = y[i] * y[i] + y[j] * y[j];
+                assert!((before - after).abs() < 1e-5, "{layout:?} pair ({i},{j})");
+            }
+            // and rotates the pair the layout says it does, with the frequency
+            // of that pair's index (inv_freq[0] is 1.0 for the first pair)
+            let (s, c) = 7.0f32.sin_cos();
+            let (i, j) = pairs[0];
+            assert!(
+                (y[i] - (orig[i] * c - orig[j] * s)).abs() < 1e-6,
+                "{layout:?}"
+            );
+            assert!(
+                (y[j] - (orig[j] * c + orig[i] * s)).abs() < 1e-6,
+                "{layout:?}"
+            );
+        }
+        // the two layouts act on different dimensions
+        let mut half = orig;
+        let mut inter = orig;
+        Rope::new(4, theta, RopeLayout::HalfSplit).apply(&mut half, 1, 3);
+        Rope::new(4, theta, RopeLayout::Interleaved).apply(&mut inter, 1, 3);
+        assert_ne!(half, inter);
+        // every head is rotated around its own dimensions
+        let rope = Rope::new(4, theta, RopeLayout::Interleaved);
+        let mut two_heads = [orig[0], orig[1], orig[2], orig[3], 0.0, 0.0, 0.0, 0.0];
+        rope.apply(&mut two_heads, 2, 5);
+        assert_eq!(two_heads[4..], [0.0; 4]);
+    }
+
+    #[test]
+    fn qk_norm_normalizes_per_head_or_whole_vector() {
+        let x = [3.0f32, 0.0, 0.0, 1.0, 0.0, 4.0, 0.0, 2.0];
+        // a weight of head_dim is shared by every head
+        let mut per_head = x;
+        qk_norm(&mut per_head, &[1.0; 4], 2, 0.0);
+        for h in 0..2 {
+            let ss: f32 = per_head[h * 4..(h + 1) * 4].iter().map(|v| v * v).sum();
+            assert!((ss - 4.0).abs() < 1e-5, "head {h} has norm² {ss}");
+        }
+        // a weight of the whole vector normalizes it in one go
+        let mut whole = x;
+        qk_norm(&mut whole, &[1.0; 8], 2, 0.0);
+        let ss: f32 = whole.iter().map(|v| v * v).sum();
+        assert!((ss - 8.0).abs() < 1e-5);
+        assert_ne!(per_head, whole);
+        // the weight scales the normalized value
+        let mut scaled = x;
+        qk_norm(&mut scaled, &[2.0; 4], 2, 0.0);
+        for (a, b) in scaled.iter().zip(&per_head) {
+            assert!((a - 2.0 * b).abs() < 1e-5);
+        }
+    }
+
+    /// A tiny dense Qwen3-style model: attention biases, per-head qk-norm,
+    /// interleaved rope, a plain FFN and tied embeddings (no `output.weight`).
+    struct DenseFixture {
+        n_embd: usize,
+        n_head: usize,
+        hd: usize,
+        n_ff: usize,
+        vocab: usize,
+        eps: f32,
+        theta: f32,
+        embd: Vec<f32>,
+        attn_norm: Vec<f32>,
+        wq: Vec<f32>,
+        bq: Vec<f32>,
+        wk: Vec<f32>,
+        bk: Vec<f32>,
+        wv: Vec<f32>,
+        bv: Vec<f32>,
+        wo: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        wg: Vec<f32>,
+        wu: Vec<f32>,
+        wd: Vec<f32>,
+        out_norm: Vec<f32>,
+    }
+
+    fn matvec(w: &[f32], x: &[f32], rows: usize) -> Vec<f32> {
+        (0..rows)
+            .map(|r| dot(&w[r * x.len()..(r + 1) * x.len()], x))
+            .collect()
+    }
+
+    fn head_rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+        let scale = 1.0 / (ms + eps).sqrt();
+        x.iter().zip(w).map(|(&v, &g)| v * scale * g).collect()
+    }
+
+    /// ggml's "normal" rope: pairs (2i, 2i+1), as the Qwen converter leaves them.
+    fn rope_normal(x: &mut [f32], pos: usize, theta: f32) {
+        let hd = x.len();
+        for i in 0..hd / 2 {
+            let inv = 1.0 / theta.powf((2 * i) as f32 / hd as f32);
+            let (s, c) = (inv * pos as f32).sin_cos();
+            let (a, b) = (x[2 * i], x[2 * i + 1]);
+            x[2 * i] = a * c - b * s;
+            x[2 * i + 1] = b * c + a * s;
+        }
+    }
+
+    impl DenseFixture {
+        fn new() -> Self {
+            let (n_embd, n_head, hd, n_ff, vocab) = (8usize, 2usize, 4usize, 12usize, 6usize);
+            let mut s = 0x1234_5678u32;
+            let state = &mut s;
+            let take = |state: &mut u32, n: usize, scale: f32| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        *state ^= *state << 13;
+                        *state ^= *state >> 17;
+                        *state ^= *state << 5;
+                        ((*state >> 8) as f32 / 16_777_216.0 - 0.5) * scale
+                    })
+                    .collect()
+            };
+            let unit = |state: &mut u32, n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        *state ^= *state << 13;
+                        *state ^= *state >> 17;
+                        *state ^= *state << 5;
+                        1.0 + (*state >> 8) as f32 / 16_777_216.0 * 0.5
+                    })
+                    .collect()
+            };
+            Self {
+                n_embd,
+                n_head,
+                hd,
+                n_ff,
+                vocab,
+                eps: 1e-5,
+                theta: 10_000.0,
+                embd: take(state, vocab * n_embd, 0.4),
+                attn_norm: unit(state, n_embd),
+                wq: take(state, n_embd * n_embd, 0.4),
+                bq: take(state, n_embd, 0.2),
+                wk: take(state, n_embd * n_embd, 0.4),
+                bk: take(state, n_embd, 0.2),
+                wv: take(state, n_embd * n_embd, 0.4),
+                bv: take(state, n_embd, 0.2),
+                wo: take(state, n_embd * n_embd, 0.4),
+                q_norm: unit(state, hd),
+                k_norm: unit(state, hd),
+                ffn_norm: unit(state, n_embd),
+                wg: take(state, n_ff * n_embd, 0.4),
+                wu: take(state, n_ff * n_embd, 0.4),
+                wd: take(state, n_embd * n_ff, 0.4),
+                out_norm: unit(state, n_embd),
+            }
+        }
+
+        /// Naive single-token-at-a-time causal forward, written from the maths
+        /// rather than from `forward_tokens`.
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (n_embd, n_head, hd, n_ff, eps) =
+                (self.n_embd, self.n_head, self.hd, self.n_ff, self.eps);
+            let mut keys: Vec<Vec<f32>> = Vec::new();
+            let mut vals: Vec<Vec<f32>> = Vec::new();
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| self.embd[t as usize * n_embd..(t as usize + 1) * n_embd].to_vec())
+                .collect();
+            for (pos, cur) in x.iter_mut().enumerate() {
+                let h = rmsnorm(cur, &self.attn_norm, eps);
+                let mut q = matvec(&self.wq, &h, n_embd);
+                let mut k = matvec(&self.wk, &h, n_embd);
+                let mut v = matvec(&self.wv, &h, n_embd);
+                for (o, b) in [
+                    (q.as_mut_slice(), &self.bq),
+                    (k.as_mut_slice(), &self.bk),
+                    (v.as_mut_slice(), &self.bv),
+                ] {
+                    for (o, b) in o.iter_mut().zip(b) {
+                        *o += b;
+                    }
+                }
+                for hh in 0..n_head {
+                    let s = hh * hd..(hh + 1) * hd;
+                    let qn = head_rmsnorm(&q[s.clone()], &self.q_norm, eps);
+                    q[s.clone()].copy_from_slice(&qn);
+                    let kn = head_rmsnorm(&k[s.clone()], &self.k_norm, eps);
+                    k[s.clone()].copy_from_slice(&kn);
+                    rope_normal(&mut q[s.clone()], pos, self.theta);
+                    rope_normal(&mut k[s.clone()], pos, self.theta);
+                }
+                keys.push(k);
+                vals.push(v);
+                let mut attn = vec![0f32; n_embd];
+                for hh in 0..n_head {
+                    let qh = &q[hh * hd..(hh + 1) * hd];
+                    let mut scores: Vec<f32> = (0..=pos)
+                        .map(|t| dot(qh, &keys[t][hh * hd..(hh + 1) * hd]) / (hd as f32).sqrt())
+                        .collect();
+                    softmax(&mut scores);
+                    for (t, w) in scores.iter().enumerate() {
+                        for j in 0..hd {
+                            attn[hh * hd + j] += w * vals[t][hh * hd + j];
+                        }
+                    }
+                }
+                let o = matvec(&self.wo, &attn, n_embd);
+                for (xi, oi) in cur.iter_mut().zip(&o) {
+                    *xi += oi;
+                }
+                let h2 = rmsnorm(cur, &self.ffn_norm, eps);
+                let g = matvec(&self.wg, &h2, n_ff);
+                let u = matvec(&self.wu, &h2, n_ff);
+                let gu: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                let d = matvec(&self.wd, &gu, n_embd);
+                for (xi, di) in cur.iter_mut().zip(&d) {
+                    *xi += di;
+                }
+            }
+            let h = rmsnorm(x.last().unwrap(), &self.out_norm, eps);
+            matvec(&self.embd, &h, self.vocab)
+        }
+
+        /// Write the model as a GGUF, with no `output.weight` (tied embeddings).
+        fn write_gguf(&self, path: &std::path::Path) {
+            use MetaValue::*;
+            let meta: Vec<(&str, MetaValue)> = vec![
+                ("general.architecture", String("qwen3".into())),
+                ("qwen3.embedding_length", U32(self.n_embd as u32)),
+                ("qwen3.block_count", U32(1)),
+                ("qwen3.attention.head_count", U32(self.n_head as u32)),
+                ("qwen3.attention.head_count_kv", U32(self.n_head as u32)),
+                ("qwen3.attention.key_length", U32(self.hd as u32)),
+                ("qwen3.feed_forward_length", U32(self.n_ff as u32)),
+                ("qwen3.context_length", U32(16)),
+                ("qwen3.attention.layer_norm_rms_epsilon", F32(self.eps)),
+                ("qwen3.rope.freq_base", F32(self.theta)),
+                (
+                    "tokenizer.ggml.tokens",
+                    Array((0..self.vocab).map(|i| String(format!("t{i}"))).collect()),
+                ),
+            ];
+            let (e, hd, ff, v) = (self.n_embd, self.hd, self.n_ff, self.vocab);
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = vec![
+                ("token_embd.weight", vec![e as u64, v as u64], &self.embd),
+                ("blk.0.attn_norm.weight", vec![e as u64], &self.attn_norm),
+                ("blk.0.attn_q.weight", vec![e as u64, e as u64], &self.wq),
+                ("blk.0.attn_q.bias", vec![e as u64], &self.bq),
+                ("blk.0.attn_k.weight", vec![e as u64, e as u64], &self.wk),
+                ("blk.0.attn_k.bias", vec![e as u64], &self.bk),
+                ("blk.0.attn_v.weight", vec![e as u64, e as u64], &self.wv),
+                ("blk.0.attn_v.bias", vec![e as u64], &self.bv),
+                (
+                    "blk.0.attn_output.weight",
+                    vec![e as u64, e as u64],
+                    &self.wo,
+                ),
+                ("blk.0.attn_q_norm.weight", vec![hd as u64], &self.q_norm),
+                ("blk.0.attn_k_norm.weight", vec![hd as u64], &self.k_norm),
+                ("blk.0.ffn_norm.weight", vec![e as u64], &self.ffn_norm),
+                ("blk.0.ffn_gate.weight", vec![e as u64, ff as u64], &self.wg),
+                ("blk.0.ffn_up.weight", vec![e as u64, ff as u64], &self.wu),
+                ("blk.0.ffn_down.weight", vec![ff as u64, e as u64], &self.wd),
+                ("output_norm.weight", vec![e as u64], &self.out_norm),
+            ];
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    /// Minimal GGUF writer: F32 tensors, string arrays, 32-byte alignment.
+    fn write_gguf(
+        path: &std::path::Path,
+        meta: &[(&str, MetaValue)],
+        tensors: &[(&str, Vec<u64>, &[f32])],
+    ) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(meta.len() as u64).to_le_bytes());
+        for (key, value) in meta {
+            push_str(&mut buf, key);
+            match value {
+                MetaValue::U32(v) => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                MetaValue::F32(v) => {
+                    buf.extend_from_slice(&6u32.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+                MetaValue::String(s) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut buf, s);
+                }
+                MetaValue::Array(a) => {
+                    buf.extend_from_slice(&9u32.to_le_bytes());
+                    buf.extend_from_slice(&8u32.to_le_bytes()); // element type: string
+                    buf.extend_from_slice(&(a.len() as u64).to_le_bytes());
+                    for e in a {
+                        if let MetaValue::String(s) = e {
+                            push_str(&mut buf, s);
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut offset = 0u64;
+        for (name, dims, data) in tensors {
+            push_str(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += (data.len() * 4).div_ceil(32) as u64 * 32;
+        }
+        while buf.len() % 32 != 0 {
+            buf.push(0);
+        }
+        for (_, _, data) in tensors {
+            for v in data.iter() {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            while buf.len() % 32 != 0 {
+                buf.push(0);
+            }
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn dense_qwen3_gguf_matches_a_reference_forward() {
+        let fixture = DenseFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-qwen3-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeConfig, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let tokens = [5u32, 1, 4];
+            let logits = model.forward_tokens(&tokens)?;
+            Ok((model.cfg.clone(), logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (cfg, logits) = result.unwrap();
+
+        assert_eq!(cfg.arch, "qwen3");
+        assert_eq!(cfg.head_dim, fixture.hd);
+        assert!(!cfg.is_moe());
+        assert_eq!(MoeConfig::rope_layout(&cfg.arch), RopeLayout::Interleaved);
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
         }
     }
 }
