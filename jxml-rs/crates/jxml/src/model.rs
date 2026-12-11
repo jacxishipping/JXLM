@@ -990,7 +990,18 @@ impl MoeModel {
                 };
                 let kv_lora = meta_usize("attention.kv_lora_rank")?;
                 let qk_rope = meta_usize("rope.dimension_count")?;
-                let qk_nope = meta_usize("attention.key_length_mla")?;
+                // key_length_mla is the whole MLA key width, the unrotated part
+                // plus the rotated one
+                let qk_head = meta_usize("attention.key_length_mla")?;
+                let qk_nope = qk_head.checked_sub(qk_rope).filter(|&n| n > 0).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{}.attention.key_length_mla ({qk_head}) must exceed rope.dimension_count ({qk_rope})",
+                            cfg.arch
+                        ),
+                    )
+                })?;
                 let v_head = meta_usize("attention.value_length_mla")?;
                 let kv_a = load_qmat(&g, &p("attn_kv_a_mqa.weight"))?;
                 if kv_a.rows != kv_lora + qk_rope || kv_a.cols != cfg.n_embd {
@@ -2807,7 +2818,10 @@ mod tests {
                 ("glm-dsa.rope.dimension_count", U32(self.rope as u32)),
                 ("glm-dsa.attention.q_lora_rank", U32(self.q_rank as u32)),
                 ("glm-dsa.attention.kv_lora_rank", U32(self.kv_lora as u32)),
-                ("glm-dsa.attention.key_length_mla", U32(self.nope as u32)),
+                (
+                    "glm-dsa.attention.key_length_mla",
+                    U32((self.nope + self.rope) as u32),
+                ),
                 (
                     "glm-dsa.attention.value_length_mla",
                     U32(self.v_head as u32),
