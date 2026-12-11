@@ -64,6 +64,19 @@ pub struct MoeConfig {
     pub router_scale: f32,
     /// RMS-normalise the token embedding without a weight (Muse Spark)
     pub embed_norm: bool,
+    /// DeltaNet key heads (`ssm.group_count`) of the Qwen3.5/3.6 linear layers
+    pub dn_k_heads: usize,
+    /// DeltaNet value heads (`ssm.time_step_rank`)
+    pub dn_v_heads: usize,
+    /// DeltaNet key width per head (`ssm.state_size`)
+    pub dn_k_dim: usize,
+    /// DeltaNet value width per head (`ssm.inner_size / ssm.time_step_rank`)
+    pub dn_v_dim: usize,
+    /// DeltaNet depthwise convolution taps (`ssm.conv_kernel`)
+    pub dn_conv_k: usize,
+    /// every `full_attention_interval`-th Qwen3.5/3.6 layer is full attention
+    /// (`full_attention_interval`, default 4)
+    pub full_attention_interval: usize,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -79,6 +92,8 @@ const SUPPORTED_ARCHS: &[&str] = &[
     "muse-spark",
     "olmoe",
     "qwen3",
+    "qwen35",
+    "qwen35moe",
     "qwen3moe",
 ];
 
@@ -87,7 +102,6 @@ const SUPPORTED_ARCHS: &[&str] = &[
 /// missing tensor.
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
-        "qwen35" | "qwen35moe" => "its layers mix DeltaNet linear attention with gated attention",
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
         "kimi-k3" => "Kimi delta attention",
         "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
@@ -116,8 +130,9 @@ impl MoeConfig {
         match arch {
             // LFM3 rotates the pairs (j, j + head_dim/2) on a prefix of the
             // head only, which is the HF layout; Muse Spark stores
-            // llama.cpp-permuted rotary rows, which the loader un-permutes
-            "olmoe" | "lfm3" | "muse-spark" => RopeLayout::HalfSplit,
+            // llama.cpp-permuted rotary rows, which the loader un-permutes.
+            // Qwen3.5/3.6 (qwen35.c rope_head_partial) also rotates (j, j + d/2)
+            "olmoe" | "lfm3" | "muse-spark" | "qwen35" | "qwen35moe" => RopeLayout::HalfSplit,
             _ => RopeLayout::Interleaved,
         }
     }
@@ -163,6 +178,10 @@ impl MoeConfig {
             .and_then(|v| v.as_f32())
             .unwrap_or(1.0);
         let muse = arch == "muse-spark";
+        let qwen35 = arch == "qwen35" || arch == "qwen35moe";
+        // DeltaNet widths, only present in the Qwen3.5/3.6 hybrid files
+        let dn_v_heads = get_u(&p("ssm.time_step_rank")).unwrap_or(0);
+        let dn_inner = get_u(&p("ssm.inner_size")).unwrap_or(0);
         Ok(Self {
             arch: arch.clone(),
             n_embd,
@@ -222,6 +241,16 @@ impl MoeConfig {
             // applies to the output logits
             router_scale: if muse { logit_scale } else { 1.0 },
             embed_norm: muse,
+            dn_k_heads: get_u(&p("ssm.group_count")).unwrap_or(0),
+            dn_v_heads,
+            dn_k_dim: get_u(&p("ssm.state_size")).unwrap_or(0),
+            dn_v_dim: dn_inner.checked_div(dn_v_heads).unwrap_or(0),
+            dn_conv_k: get_u(&p("ssm.conv_kernel")).unwrap_or(0),
+            full_attention_interval: if qwen35 {
+                get_u(&p("full_attention_interval")).unwrap_or(4)
+            } else {
+                0
+            },
         })
     }
 }
@@ -795,6 +824,30 @@ pub struct ShortConv {
     pub out_proj: QMat,
 }
 
+/// Qwen3.5/3.6's Gated DeltaNet, which replaces attention on its linear
+/// layers: a depthwise short convolution, then a gated delta-rule recurrence
+/// over a per-head state matrix.
+pub struct DeltaNet {
+    /// [2*k_heads*k_dim + v_heads*v_dim, n_embd] query, key and value together
+    pub qkv: QMat,
+    /// [v_heads*v_dim, n_embd] gate of the output (`in_proj_z`)
+    pub z: QMat,
+    /// [v_heads, n_embd] delta scale, before the sigmoid (`in_proj_b`)
+    pub b: QMat,
+    /// [v_heads, n_embd] decay logits, before the softplus (`in_proj_a`)
+    pub a: QMat,
+    /// [conv_dim, conv_k] depthwise convolution taps, row-major, F32
+    pub conv: Vec<f32>,
+    /// [v_heads] softplus offset of the decay
+    pub dt_bias: Vec<f32>,
+    /// [v_heads] decay magnitude, already negative
+    pub a_log: Vec<f32>,
+    /// [v_dim] weight of the RMSNorm on each head's readout
+    pub norm: Vec<f32>,
+    /// [n_embd, v_heads*v_dim]
+    pub out: QMat,
+}
+
 pub struct Layer {
     pub attn_norm: Vec<f32>,
     pub wq: QMat,
@@ -843,6 +896,8 @@ pub struct Layer {
     /// short convolution instead of attention; `wq`/`wk`/`wv`/`wo` are
     /// unused placeholders and the layer neither rotates nor caches KV
     pub shortconv: Option<ShortConv>,
+    /// DeltaNet recurrence instead of attention (Qwen3.5/3.6)
+    pub deltanet: Option<DeltaNet>,
     /// sigmoid gate of the attention output: [n_head, n_embd], one scalar
     /// per head broadcast over its width (LFM3), or
     /// [n_head * head_dim, n_embd], elementwise over the concatenated heads
@@ -888,6 +943,9 @@ pub struct MoeModel {
     /// short-convolution state per layer: [n_embd, k - 1] ring per channel,
     /// oldest first, empty on layers without one
     pub conv: Vec<Vec<f32>>,
+    /// DeltaNet state per layer: [v_heads * k_dim * v_dim], the `[k_dim,
+    /// v_dim]` matrix of every value head, empty on other layers
+    pub dn_rec: Vec<Vec<f32>>,
     /// expert streaming store, when expert weights are not resident
     pub store: Option<Arc<ExpertStore>>,
 }
@@ -1328,6 +1386,9 @@ impl MoeModel {
             let is_conv = g.tensor(&p("attn_q.weight")).is_none()
                 && (g.tensor(&p("shortconv.in_proj.weight")).is_some()
                     || g.tensor(&p("conv.in_proj.weight")).is_some());
+            // Qwen3.5/3.6 alternates full attention with Gated DeltaNet
+            // layers, which store their query, key and value fused.
+            let is_deltanet = g.tensor(&p("attn_qkv.weight")).is_some();
             // Per-layer attention variants.
             let sliding_layer = sliding
                 .as_ref()
@@ -1562,7 +1623,7 @@ impl MoeModel {
             // An MLA layer has no plain q/k/v/output projections: its
             // attention lives in the `Mla` above, so the slots get stubs.
             let stub = || QMat::new(1, 1, GgmlType::F32, vec![0u8; 4]);
-            let (mut wq, mut wk, wv, wo) = if mla.is_some() || is_conv {
+            let (mut wq, mut wk, wv, wo) = if mla.is_some() || is_conv || is_deltanet {
                 (stub(), stub(), stub(), stub())
             } else {
                 (
@@ -1575,12 +1636,18 @@ impl MoeModel {
             // Muse Spark stores its rotary rows in llama.cpp's permuted
             // order: swap them back so the HF-layout rope pairs
             // (j, j + head_dim/2).
-            if cfg.arch == "muse-spark" && mla.is_none() && !is_conv {
+            if cfg.arch == "muse-spark" && mla.is_none() && !is_conv && !is_deltanet {
                 unpermute_rope_rows(&mut wq, cfg.n_head, cfg.head_dim())?;
                 unpermute_rope_rows(&mut wk, cfg.n_head_kv, cfg.head_dim())?;
             }
-            let attn_gate = mla.is_none() && wq.rows == 2 * cfg.n_head * cfg.head_dim();
-            if mla.is_none() && !is_conv && wq.rows != cfg.n_head * cfg.head_dim() && !attn_gate {
+            let attn_gate =
+                mla.is_none() && !is_deltanet && wq.rows == 2 * cfg.n_head * cfg.head_dim();
+            if mla.is_none()
+                && !is_conv
+                && !is_deltanet
+                && wq.rows != cfg.n_head * cfg.head_dim()
+                && !attn_gate
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -1692,7 +1759,127 @@ impl MoeModel {
             } else {
                 None
             };
-            let head_gate = if is_conv || g.tensor(&p("attn_gate.weight")).is_none() {
+            let deltanet = if is_deltanet {
+                let kv = cfg.dn_k_heads * cfg.dn_k_dim;
+                let vv = cfg.dn_v_heads * cfg.dn_v_dim;
+                let conv_dim = 2 * kv + vv;
+                let missing =
+                    |name: &str| io::Error::new(io::ErrorKind::NotFound, format!("tensor {name}"));
+                let bad = |what: &str, got: (usize, usize), want: (usize, usize)| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: {what} is {}x{}, expected {}x{}",
+                            got.0, got.1, want.0, want.1
+                        ),
+                    )
+                };
+                if kv == 0 || vv == 0 || cfg.dn_conv_k == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("layer {l}: DeltaNet layer in a file without the ssm.* widths"),
+                    ));
+                }
+                // Ollama's converter names the decay offset `ssm_dt`
+                let opt_name = |a: &str, b: &str| -> Option<String> {
+                    if g.tensor(&p(a)).is_some() {
+                        Some(p(a))
+                    } else if g.tensor(&p(b)).is_some() {
+                        Some(p(b))
+                    } else {
+                        None
+                    }
+                };
+                let qkv = load_qmat(&g, &p("attn_qkv.weight"))?;
+                if (qkv.rows, qkv.cols) != (conv_dim, cfg.n_embd) {
+                    return Err(bad(
+                        "attn_qkv",
+                        (qkv.rows, qkv.cols),
+                        (conv_dim, cfg.n_embd),
+                    ));
+                }
+                let z_name = opt_name("attn_gate.weight", "ssm_gate.weight")
+                    .ok_or_else(|| missing(&p("ssm_gate.weight")))?;
+                let z = load_qmat(&g, &z_name)?;
+                if (z.rows, z.cols) != (vv, cfg.n_embd) {
+                    return Err(bad("ssm_gate", (z.rows, z.cols), (vv, cfg.n_embd)));
+                }
+                let b = load_qmat(&g, &p("ssm_beta.weight"))?;
+                if (b.rows, b.cols) != (cfg.dn_v_heads, cfg.n_embd) {
+                    return Err(bad(
+                        "ssm_beta",
+                        (b.rows, b.cols),
+                        (cfg.dn_v_heads, cfg.n_embd),
+                    ));
+                }
+                let a = load_qmat(&g, &p("ssm_alpha.weight"))?;
+                if (a.rows, a.cols) != (cfg.dn_v_heads, cfg.n_embd) {
+                    return Err(bad(
+                        "ssm_alpha",
+                        (a.rows, a.cols),
+                        (cfg.dn_v_heads, cfg.n_embd),
+                    ));
+                }
+                let out = load_qmat(&g, &p("ssm_out.weight"))?;
+                if (out.rows, out.cols) != (cfg.n_embd, vv) {
+                    return Err(bad("ssm_out", (out.rows, out.cols), (cfg.n_embd, vv)));
+                }
+                // the convolution is stored [conv_dim, conv_k]
+                let (dims, conv) = load_tensor_f32(&g, &p("ssm_conv1d.weight"))?;
+                if dims.len() != 2
+                    || dims[0] as usize != cfg.dn_conv_k
+                    || dims[1] as usize != conv_dim
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: ssm_conv1d has dims {dims:?}, expected [{}, {conv_dim}]",
+                            cfg.dn_conv_k
+                        ),
+                    ));
+                }
+                let dt_name =
+                    opt_name("ssm_dt.bias", "ssm_dt").ok_or_else(|| missing(&p("ssm_dt.bias")))?;
+                let dt_bias = load_tensor_f32(&g, &dt_name)?.1;
+                let a_log = load_tensor_f32(&g, &p("ssm_a"))?.1;
+                if dt_bias.len() != cfg.dn_v_heads || a_log.len() != cfg.dn_v_heads {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: DeltaNet has {} dt biases and {} decays for {} heads",
+                            dt_bias.len(),
+                            a_log.len(),
+                            cfg.dn_v_heads
+                        ),
+                    ));
+                }
+                let norm = load_tensor_f32(&g, &p("ssm_norm.weight"))?.1;
+                if norm.len() != cfg.dn_v_dim {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: ssm_norm has {} weights, expected {}",
+                            norm.len(),
+                            cfg.dn_v_dim
+                        ),
+                    ));
+                }
+                Some(DeltaNet {
+                    qkv,
+                    z,
+                    b,
+                    a,
+                    conv,
+                    dt_bias,
+                    a_log,
+                    norm,
+                    out,
+                })
+            } else {
+                None
+            };
+            let head_gate = if is_conv || is_deltanet || g.tensor(&p("attn_gate.weight")).is_none()
+            {
                 None
             } else {
                 let gate = load_qmat(&g, &p("attn_gate.weight"))?;
@@ -1810,6 +1997,7 @@ impl MoeModel {
                 },
                 mla,
                 shortconv,
+                deltanet,
                 head_gate,
                 attn_out_norm: cfg.arch == "muse-spark",
                 attn_resid: resid("attn_resid")?,
@@ -1829,6 +2017,9 @@ impl MoeModel {
                 // a convolution layer keeps a short ring per channel instead
                 // of a KV cache
                 None if l.shortconv.is_some() => (Vec::new(), Vec::new()),
+                // so does a DeltaNet layer, whose recurrent state lives in
+                // `dn_rec`
+                None if l.deltanet.is_some() => (Vec::new(), Vec::new()),
                 None => {
                     let kv_dim = cfg.n_head_kv * cfg.head_dim();
                     (
@@ -1838,13 +2029,27 @@ impl MoeModel {
                 }
             })
             .collect();
-        let conv = layers
+        let conv: Vec<Vec<f32>> = layers
             .iter()
             .map(|l| match &l.shortconv {
                 Some(s) => vec![0f32; cfg.n_embd * (s.k - 1)],
                 None => Vec::new(),
             })
             .collect();
+        // DeltaNet layers keep a [k_dim, v_dim] state per value head plus the
+        // ring of their depthwise convolution.
+        let mut dn_rec = Vec::with_capacity(layers.len());
+        let mut conv = conv;
+        for (l, layer) in layers.iter().enumerate() {
+            match &layer.deltanet {
+                Some(d) => {
+                    dn_rec.push(vec![0f32; cfg.dn_v_heads * cfg.dn_k_dim * cfg.dn_v_dim]);
+                    let conv_dim = d.qkv.rows;
+                    conv[l] = vec![0f32; conv_dim * (cfg.dn_conv_k - 1)];
+                }
+                None => dn_rec.push(Vec::new()),
+            }
+        }
         // Tied embeddings: the output projection is the token embedding.
         let output = if g.tensor("output.weight").is_some() {
             load_qmat(&g, "output.weight")?
@@ -1865,6 +2070,7 @@ impl MoeModel {
             cfg,
             pos: 0,
             conv,
+            dn_rec,
             store,
         })
     }
@@ -1873,6 +2079,9 @@ impl MoeModel {
         self.pos = 0;
         for c in &mut self.conv {
             c.fill(0.0);
+        }
+        for r in &mut self.dn_rec {
+            r.fill(0.0);
         }
     }
 
@@ -1963,6 +2172,28 @@ impl MoeModel {
                 sc.out_proj.matmul(&y, &mut out, batch);
                 post_norm(&mut out, layer.post_attn_norm.as_ref(), batch, d, &self.cfg);
                 add_residual(&mut x, &out, layer.attn_resid.as_ref(), d);
+                self.forward_ffn_layer(layer, &mut x, batch)?;
+                continue;
+            }
+            if let Some(dn) = &layer.deltanet {
+                let mut out = vec![0f32; batch * n_embd];
+                deltanet_forward(
+                    &self.cfg,
+                    dn,
+                    &mut self.dn_rec[li],
+                    &mut self.conv[li],
+                    &h,
+                    &mut out,
+                    batch,
+                );
+                post_norm(
+                    &mut out,
+                    layer.post_attn_norm.as_ref(),
+                    batch,
+                    n_embd,
+                    &self.cfg,
+                );
+                add_residual(&mut x, &out, layer.attn_resid.as_ref(), n_embd);
                 self.forward_ffn_layer(layer, &mut x, batch)?;
                 continue;
             }
@@ -2301,6 +2532,141 @@ impl MoeModel {
     }
 }
 
+/// The DeltaNet half of a Qwen3.5/3.6 linear layer, written into `out`.
+///
+/// Every position runs a depthwise short convolution, then a gated delta-rule
+/// update of a per-head `[k_dim, v_dim]` state: the state decays, the key
+/// reads it, the error against the value is written back, and the query reads
+/// the result. Positions are sequential because the state carries across
+/// them, and across calls.
+fn deltanet_forward(
+    cfg: &MoeConfig,
+    d: &DeltaNet,
+    rec: &mut [f32],
+    ring: &mut [f32],
+    h: &[f32],
+    out: &mut [f32],
+    batch: usize,
+) {
+    let n_embd = cfg.n_embd;
+    let (kdim, vdim) = (cfg.dn_k_dim, cfg.dn_v_dim);
+    let (vh, vk, convk) = (cfg.dn_v_heads, cfg.dn_k_heads, cfg.dn_conv_k);
+    let key_dim_tot = vk * kdim;
+    let value_dim = vh * vdim;
+    let conv_dim = 2 * key_dim_tot + value_dim;
+    let scale = 1.0 / (kdim as f32).sqrt();
+    let eps = cfg.rms_eps;
+    let w = convk - 1;
+    let softplus = |z: f32| if z > 20.0 { z } else { z.exp().ln_1p() };
+    let mut qkv = vec![0f32; conv_dim];
+    let mut z = vec![0f32; value_dim];
+    let mut bb = vec![0f32; vh];
+    let mut aa = vec![0f32; vh];
+    let mut cv = vec![0f32; conv_dim];
+    let mut qh = vec![0f32; kdim];
+    let mut kh = vec![0f32; kdim];
+    let mut kvv = vec![0f32; vdim];
+    let mut dl = vec![0f32; vdim];
+    let mut ov = vec![0f32; vdim];
+    let mut outr = vec![0f32; value_dim];
+    for b in 0..batch {
+        let hb = &h[b * n_embd..(b + 1) * n_embd];
+        d.qkv.matvec(hb, &mut qkv);
+        d.z.matvec(hb, &mut z);
+        d.b.matvec(hb, &mut bb);
+        d.a.matvec(hb, &mut aa);
+        // causal depthwise convolution with a carried ring, then silu
+        for cc in 0..conv_dim {
+            let taps = &d.conv[cc * convk..(cc + 1) * convk];
+            let rg = &mut ring[cc * w..(cc + 1) * w];
+            let mut acc = 0f32;
+            for (kk, &old) in rg.iter().enumerate() {
+                acc += taps[kk] * old;
+            }
+            acc += taps[w] * qkv[cc];
+            cv[cc] = acc / (1.0 + (-acc).exp());
+            if w > 0 {
+                rg.copy_within(1..w, 0);
+                rg[w - 1] = qkv[cc];
+            }
+        }
+        let q_in = &cv[..key_dim_tot];
+        let k_in = &cv[key_dim_tot..2 * key_dim_tot];
+        let v_in = &cv[2 * key_dim_tot..];
+        for hh in 0..vh {
+            // GGUF tiles the value heads: head h reads key head h % k_heads
+            let vk_idx = hh % vk;
+            qh.copy_from_slice(&q_in[vk_idx * kdim..(vk_idx + 1) * kdim]);
+            kh.copy_from_slice(&k_in[vk_idx * kdim..(vk_idx + 1) * kdim]);
+            // per-head l2 norm with eps inside the root; the query is scaled
+            let mut sq = 1e-6f64;
+            for &v in qh.iter() {
+                sq += (v as f64) * (v as f64);
+            }
+            let nq = sq.sqrt();
+            for v in qh.iter_mut() {
+                *v = ((*v as f64) / nq * scale as f64) as f32;
+            }
+            let mut sk = 1e-6f64;
+            for &v in kh.iter() {
+                sk += (v as f64) * (v as f64);
+            }
+            let nk = sk.sqrt();
+            for v in kh.iter_mut() {
+                *v = (*v as f64 / nk) as f32;
+            }
+            let beta = 1.0 / (1.0 + (-bb[hh]).exp());
+            // ssm_a stores A itself in a GGUF, not A_log
+            let g = d.a_log[hh] * softplus(aa[hh] + d.dt_bias[hh]);
+            let egh = g.exp();
+            let sh = &mut rec[hh * kdim * vdim..(hh + 1) * kdim * vdim];
+            for s in sh.iter_mut() {
+                *s *= egh;
+            }
+            kvv.iter_mut().for_each(|v| *v = 0.0);
+            for kk in 0..kdim {
+                let kkd = kh[kk];
+                let sr = &sh[kk * vdim..(kk + 1) * vdim];
+                for vv in 0..vdim {
+                    kvv[vv] += kkd * sr[vv];
+                }
+            }
+            let vd = &v_in[hh * vdim..(hh + 1) * vdim];
+            for vv in 0..vdim {
+                dl[vv] = (vd[vv] - kvv[vv]) * beta;
+            }
+            for kk in 0..kdim {
+                let kkd = kh[kk];
+                let sr = &mut sh[kk * vdim..(kk + 1) * vdim];
+                for vv in 0..vdim {
+                    sr[vv] += kkd * dl[vv];
+                }
+            }
+            ov.iter_mut().for_each(|v| *v = 0.0);
+            for kk in 0..kdim {
+                let qkd = qh[kk];
+                let sr = &sh[kk * vdim..(kk + 1) * vdim];
+                for vv in 0..vdim {
+                    ov[vv] += qkd * sr[vv];
+                }
+            }
+            // gated RMSNorm: plain weight, then the silu of the gate (z is in
+            // the numerator, it is not a sigmoid)
+            let mut ms = 0f64;
+            for &v in ov.iter() {
+                ms += (v as f64) * (v as f64);
+            }
+            let rr = 1.0 / (((ms / vdim as f64) as f32) + eps).sqrt();
+            for vv in 0..vdim {
+                let zr = z[hh * vdim + vv];
+                let val = ov[vv] * rr * d.norm[vv];
+                outr[hh * vdim + vv] = val * zr / (1.0 + (-zr).exp());
+            }
+        }
+        d.out.matvec(&outr, &mut out[b * n_embd..(b + 1) * n_embd]);
+    }
+}
+
 /// The attention half of an MLA layer, added into `x`.
 ///
 /// The KV cache holds the compressed latent (normalised `kv_a` output of
@@ -2511,6 +2877,12 @@ mod tests {
             logit_softcap: 0.0,
             routed_scale: 1.0,
             embed_norm: false,
+            dn_k_heads: 0,
+            dn_v_heads: 0,
+            dn_k_dim: 0,
+            dn_v_dim: 0,
+            dn_conv_k: 0,
+            full_attention_interval: 0,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -2583,6 +2955,7 @@ mod tests {
                         attn_resid: None,
                         ffn_resid: None,
                         latent: None,
+                        deltanet: None,
                     })
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
@@ -2591,6 +2964,7 @@ mod tests {
                     .map(|_| (vec![0.0; ctx * n_embd], vec![0.0; ctx * n_embd]))
                     .collect(),
                 conv: (0..n_layer).map(|_| Vec::new()).collect(),
+                dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
                 pos: 0,
                 store: None,
             }
@@ -5308,6 +5682,631 @@ mod tests {
         assert_eq!(latent.up.cols, fixture.latent);
         assert_eq!(latent.pre_norm.len(), fixture.latent);
         assert_eq!(latent.post_norm.len(), fixture.latent);
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    /// One layer of the Qwen3.5/3.6 fixture: either a Gated DeltaNet linear
+    /// layer or a gated-attention one, both feeding a routed mixture of
+    /// experts with a gated shared expert.
+    struct Qwen36Layer {
+        deltanet: bool,
+        attn_norm: Vec<f32>,
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        wo: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        qkv: Vec<f32>,
+        z: Vec<f32>,
+        beta_w: Vec<f32>,
+        alpha_w: Vec<f32>,
+        conv: Vec<f32>,
+        dt_bias: Vec<f32>,
+        ssm_a: Vec<f32>,
+        dn_norm: Vec<f32>,
+        dn_out: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        router: Vec<f32>,
+        shared_gate: Vec<f32>,
+        exp_gate: Vec<f32>,
+        exp_up: Vec<f32>,
+        exp_down: Vec<f32>,
+        sh_gate: Vec<f32>,
+        sh_up: Vec<f32>,
+        sh_down: Vec<f32>,
+    }
+
+    /// A tiny hybrid Qwen3.5/3.6: one DeltaNet layer and one gated-attention
+    /// layer, each followed by a mixture of experts and a gated shared
+    /// expert. `forward` is a naive per-token reference of the C engine.
+    struct Qwen36Fixture {
+        n_embd: usize,
+        n_head: usize,
+        n_kv: usize,
+        hd: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+        dn_k_heads: usize,
+        dn_v_heads: usize,
+        dn_k_dim: usize,
+        dn_v_dim: usize,
+        conv_k: usize,
+        n_ff: usize,
+        n_ff_shared: usize,
+        n_expert: usize,
+        topk: usize,
+        vocab: usize,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<Qwen36Layer>,
+    }
+
+    impl Qwen36Fixture {
+        fn new() -> Self {
+            let (n_embd, n_head, n_kv, hd, rope_dim) = (8usize, 2usize, 1usize, 4usize, 2usize);
+            let (dn_k_heads, dn_v_heads, dn_k_dim, dn_v_dim, conv_k) =
+                (1usize, 2usize, 2usize, 2usize, 3usize);
+            let (n_ff, n_ff_shared, n_expert, topk, vocab) =
+                (4usize, 3usize, 4usize, 2usize, 6usize);
+            let key = dn_k_heads * dn_k_dim;
+            let val = dn_v_heads * dn_v_dim;
+            let conv_dim = 2 * key + val;
+            let mut r = Lcg(0x1357_9bdf);
+            let embd = r.vec(vocab * n_embd, 1.0);
+            let out_norm = r.unit(n_embd);
+            let mut layers = Vec::new();
+            for deltanet in [true, false] {
+                let mut l = Qwen36Layer {
+                    deltanet,
+                    attn_norm: r.unit(n_embd),
+                    wq: Vec::new(),
+                    wk: Vec::new(),
+                    wv: Vec::new(),
+                    wo: Vec::new(),
+                    q_norm: Vec::new(),
+                    k_norm: Vec::new(),
+                    qkv: Vec::new(),
+                    z: Vec::new(),
+                    beta_w: Vec::new(),
+                    alpha_w: Vec::new(),
+                    conv: Vec::new(),
+                    dt_bias: Vec::new(),
+                    ssm_a: Vec::new(),
+                    dn_norm: Vec::new(),
+                    dn_out: Vec::new(),
+                    ffn_norm: r.unit(n_embd),
+                    router: r.vec(n_expert * n_embd, 0.5),
+                    shared_gate: r.vec(n_embd, 0.5),
+                    exp_gate: r.vec(n_expert * n_ff * n_embd, 0.6),
+                    exp_up: r.vec(n_expert * n_ff * n_embd, 0.6),
+                    exp_down: r.vec(n_expert * n_embd * n_ff, 0.6),
+                    sh_gate: r.vec(n_ff_shared * n_embd, 0.6),
+                    sh_up: r.vec(n_ff_shared * n_embd, 0.6),
+                    sh_down: r.vec(n_embd * n_ff_shared, 0.6),
+                };
+                if deltanet {
+                    l.qkv = r.vec(conv_dim * n_embd, 0.6);
+                    l.z = r.vec(val * n_embd, 0.6);
+                    l.beta_w = r.vec(dn_v_heads * n_embd, 0.6);
+                    l.alpha_w = r.vec(dn_v_heads * n_embd, 0.6);
+                    l.conv = r.vec(conv_dim * conv_k, 0.8);
+                    l.dt_bias = r.vec(dn_v_heads, 0.4);
+                    // a GGUF stores `A` itself, negative for a decaying state
+                    l.ssm_a = (0..dn_v_heads).map(|_| -0.5 - r.next()).collect();
+                    l.dn_norm = r.unit(dn_v_dim);
+                    l.dn_out = r.vec(n_embd * val, 0.6);
+                } else {
+                    l.wq = r.vec(n_head * 2 * hd * n_embd, 0.6);
+                    l.wk = r.vec(n_kv * hd * n_embd, 0.6);
+                    l.wv = r.vec(n_kv * hd * n_embd, 0.6);
+                    l.wo = r.vec(n_embd * n_head * hd, 0.6);
+                    l.q_norm = r.unit(hd);
+                    l.k_norm = r.unit(hd);
+                }
+                layers.push(l);
+            }
+            Self {
+                n_embd,
+                n_head,
+                n_kv,
+                hd,
+                rope_dim,
+                theta: 10_000.0,
+                eps: 1e-5,
+                dn_k_heads,
+                dn_v_heads,
+                dn_k_dim,
+                dn_v_dim,
+                conv_k,
+                n_ff,
+                n_ff_shared,
+                n_expert,
+                topk,
+                vocab,
+                embd,
+                out_norm,
+                layers,
+            }
+        }
+
+        fn key_dim(&self) -> usize {
+            self.dn_k_heads * self.dn_k_dim
+        }
+
+        fn value_dim(&self) -> usize {
+            self.dn_v_heads * self.dn_v_dim
+        }
+
+        fn conv_dim(&self) -> usize {
+            2 * self.key_dim() + self.value_dim()
+        }
+
+        /// ggml's half-split rotation of the first `rope_dim` elements of a
+        /// head: pair `i` with `i + dim/2` at frequency `theta^(-2i/dim)`.
+        fn rope_half(&self, x: &mut [f32], pos: usize) {
+            let d = self.rope_dim;
+            for i in 0..d / 2 {
+                let inv = self.theta.powf(-2.0 * i as f32 / d as f32);
+                let (s, c) = (inv * pos as f32).sin_cos();
+                let (a, b) = (x[i], x[i + d / 2]);
+                x[i] = a * c - b * s;
+                x[i + d / 2] = b * c + a * s;
+            }
+        }
+
+        /// L2 normalization with the epsilon inside the square root.
+        fn l2(x: &mut [f32], eps: f64) {
+            let sum: f64 = eps + x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            let n = sum.sqrt();
+            for v in x.iter_mut() {
+                *v = (*v as f64 / n) as f32;
+            }
+        }
+
+        fn softplus(z: f32) -> f32 {
+            if z > 20.0 {
+                z
+            } else {
+                z.exp().ln_1p()
+            }
+        }
+
+        /// One DeltaNet step: convolution, gated delta rule, gated norm.
+        fn deltanet(
+            &self,
+            l: &Qwen36Layer,
+            rec: &mut [f32],
+            ring: &mut [f32],
+            h: &[f32],
+        ) -> Vec<f32> {
+            let e = self.n_embd;
+            let (kdim, vdim) = (self.dn_k_dim, self.dn_v_dim);
+            let (vh, vk, convk) = (self.dn_v_heads, self.dn_k_heads, self.conv_k);
+            let key = self.key_dim();
+            let val = self.value_dim();
+            let conv_dim = self.conv_dim();
+            let scale = 1.0 / (kdim as f32).sqrt();
+            let qkv = matvec(&l.qkv, h, conv_dim);
+            let z = matvec(&l.z, h, val);
+            let b = matvec(&l.beta_w, h, vh);
+            let a = matvec(&l.alpha_w, h, vh);
+            let w = convk - 1;
+            let mut cv = vec![0f32; conv_dim];
+            for cc in 0..conv_dim {
+                let taps = &l.conv[cc * convk..(cc + 1) * convk];
+                let mut acc = taps[w] * qkv[cc];
+                for kk in 0..w {
+                    acc += taps[kk] * ring[cc * w + kk];
+                }
+                cv[cc] = acc / (1.0 + (-acc).exp());
+                if w > 0 {
+                    ring.copy_within(cc * w + 1..(cc + 1) * w, cc * w);
+                    ring[cc * w + w - 1] = qkv[cc];
+                }
+            }
+            let mut outr = vec![0f32; val];
+            for hh in 0..vh {
+                let vk_idx = hh % vk;
+                let mut q = cv[vk_idx * kdim..(vk_idx + 1) * kdim].to_vec();
+                let mut k = cv[key + vk_idx * kdim..key + (vk_idx + 1) * kdim].to_vec();
+                Self::l2(&mut q, 1e-6);
+                for v in q.iter_mut() {
+                    *v *= scale;
+                }
+                Self::l2(&mut k, 1e-6);
+                let beta = sigmoid(b[hh]);
+                let g = l.ssm_a[hh] * Self::softplus(a[hh] + l.dt_bias[hh]);
+                let sh = &mut rec[hh * kdim * vdim..(hh + 1) * kdim * vdim];
+                for s in sh.iter_mut() {
+                    *s *= g.exp();
+                }
+                let mut kvv = vec![0f32; vdim];
+                for kk in 0..kdim {
+                    for vv in 0..vdim {
+                        kvv[vv] += k[kk] * sh[kk * vdim + vv];
+                    }
+                }
+                let vd = &cv[2 * key + hh * vdim..2 * key + (hh + 1) * vdim];
+                let delta: Vec<f32> = (0..vdim).map(|vv| (vd[vv] - kvv[vv]) * beta).collect();
+                for kk in 0..kdim {
+                    for vv in 0..vdim {
+                        sh[kk * vdim + vv] += k[kk] * delta[vv];
+                    }
+                }
+                let mut o = vec![0f32; vdim];
+                for kk in 0..kdim {
+                    for vv in 0..vdim {
+                        o[vv] += q[kk] * sh[kk * vdim + vv];
+                    }
+                }
+                let ms: f32 = o.iter().map(|v| v * v).sum::<f32>() / vdim as f32;
+                let rr = 1.0 / (ms + self.eps).sqrt();
+                for vv in 0..vdim {
+                    let zr = z[hh * vdim + vv];
+                    outr[hh * vdim + vv] = o[vv] * rr * l.dn_norm[vv] * (zr / (1.0 + (-zr).exp()));
+                }
+            }
+            matvec(&l.dn_out, &outr, e)
+        }
+
+        /// The routed experts plus the gated shared expert of one layer.
+        fn moe(&self, l: &Qwen36Layer, h: &[f32]) -> Vec<f32> {
+            let (e, ff) = (self.n_embd, self.n_ff);
+            let mut logits = matvec(&l.router, h, self.n_expert);
+            softmax(&mut logits);
+            let mut order: Vec<usize> = (0..self.n_expert).collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let top = &order[..self.topk];
+            let wsum: f32 = top.iter().map(|&x| logits[x]).sum();
+            let mut out = vec![0f32; e];
+            for &x in top {
+                let g = &l.exp_gate[x * ff * e..(x + 1) * ff * e];
+                let u = &l.exp_up[x * ff * e..(x + 1) * ff * e];
+                let d = &l.exp_down[x * e * ff..(x + 1) * e * ff];
+                let gg = matvec(g, h, ff);
+                let uu = matvec(u, h, ff);
+                let act: Vec<f32> = gg.iter().zip(&uu).map(|(&a, &b)| silu(a) * b).collect();
+                let y = matvec(d, &act, e);
+                let w = logits[x] / wsum;
+                for (o, &y) in out.iter_mut().zip(&y) {
+                    *o += w * y;
+                }
+            }
+            let sg = matvec(&l.sh_gate, h, self.n_ff_shared);
+            let su = matvec(&l.sh_up, h, self.n_ff_shared);
+            let act: Vec<f32> = sg.iter().zip(&su).map(|(&a, &b)| silu(a) * b).collect();
+            let sy = matvec(&l.sh_down, &act, e);
+            let gate = sigmoid(matvec(&l.shared_gate, h, 1)[0]);
+            for (o, &y) in out.iter_mut().zip(&sy) {
+                *o += gate * y;
+            }
+            out
+        }
+
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (e, hd, n_head, n_kv) = (self.n_embd, self.hd, self.n_head, self.n_kv);
+            let kv_dim = n_kv * hd;
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| {
+                    let t = t as usize;
+                    self.embd[t * e..(t + 1) * e].to_vec()
+                })
+                .collect();
+            for l in &self.layers {
+                let mut keys: Vec<Vec<f32>> = Vec::new();
+                let mut vals: Vec<Vec<f32>> = Vec::new();
+                let mut rec = vec![0f32; self.dn_v_heads * self.dn_k_dim * self.dn_v_dim];
+                let mut ring = vec![0f32; self.conv_dim() * (self.conv_k - 1)];
+                for (pos, cur) in x.iter_mut().enumerate() {
+                    let h = rmsnorm(cur, &l.attn_norm, self.eps);
+                    let a = if l.deltanet {
+                        self.deltanet(l, &mut rec, &mut ring, &h)
+                    } else {
+                        let mut q = matvec(&l.wq, &h, n_head * 2 * hd);
+                        let mut k = matvec(&l.wk, &h, kv_dim);
+                        let v = matvec(&l.wv, &h, kv_dim);
+                        for hh in 0..n_head {
+                            let b = hh * 2 * hd;
+                            let n = rmsnorm(&q[b..b + hd], &l.q_norm, self.eps);
+                            q[b..b + hd].copy_from_slice(&n);
+                            self.rope_half(&mut q[b..b + hd], pos);
+                        }
+                        for hh in 0..n_kv {
+                            let b = hh * hd;
+                            let n = rmsnorm(&k[b..b + hd], &l.k_norm, self.eps);
+                            k[b..b + hd].copy_from_slice(&n);
+                            self.rope_half(&mut k[b..b + hd], pos);
+                        }
+                        keys.push(k);
+                        vals.push(v);
+                        let group = n_head / n_kv;
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        let mut ctx = vec![0f32; n_head * hd];
+                        for hh in 0..n_head {
+                            let kvh = hh / group;
+                            let qh = &q[hh * 2 * hd..hh * 2 * hd + hd];
+                            let mut scores: Vec<f32> = keys
+                                .iter()
+                                .map(|k| dot(qh, &k[kvh * hd..(kvh + 1) * hd]) * scale)
+                                .collect();
+                            softmax(&mut scores);
+                            let out = &mut ctx[hh * hd..(hh + 1) * hd];
+                            for (t, &w) in scores.iter().enumerate() {
+                                let vt = &vals[t][kvh * hd..(kvh + 1) * hd];
+                                for j in 0..hd {
+                                    out[j] += w * vt[j];
+                                }
+                            }
+                            for j in 0..hd {
+                                out[j] *= sigmoid(q[hh * 2 * hd + hd + j]);
+                            }
+                        }
+                        matvec(&l.wo, &ctx, e)
+                    };
+                    for (xi, ai) in cur.iter_mut().zip(&a) {
+                        *xi += ai;
+                    }
+                    let f = rmsnorm(cur, &l.ffn_norm, self.eps);
+                    let f = self.moe(l, &f);
+                    for (xi, fi) in cur.iter_mut().zip(&f) {
+                        *xi += fi;
+                    }
+                }
+            }
+            let h = rmsnorm(x.last().unwrap(), &self.out_norm, self.eps);
+            matvec(&self.embd, &h, self.vocab)
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            let (e, hd, n_head, n_kv) = (self.n_embd, self.hd, self.n_head, self.n_kv);
+            let (n_ff, ffs, n_expert) = (self.n_ff, self.n_ff_shared, self.n_expert);
+            let (val, convk) = (self.value_dim(), self.conv_k);
+            let conv_dim = self.conv_dim();
+            let meta: Vec<(&str, MetaValue)> = vec![
+                (
+                    "general.architecture",
+                    MetaValue::String("qwen35moe".into()),
+                ),
+                (
+                    "qwen35moe.block_count",
+                    MetaValue::U32(self.layers.len() as u32),
+                ),
+                ("qwen35moe.context_length", MetaValue::U32(16)),
+                ("qwen35moe.embedding_length", MetaValue::U32(e as u32)),
+                ("qwen35moe.feed_forward_length", MetaValue::U32(ffs as u32)),
+                (
+                    "qwen35moe.expert_feed_forward_length",
+                    MetaValue::U32(n_ff as u32),
+                ),
+                (
+                    "qwen35moe.expert_shared_feed_forward_length",
+                    MetaValue::U32(ffs as u32),
+                ),
+                ("qwen35moe.expert_count", MetaValue::U32(n_expert as u32)),
+                (
+                    "qwen35moe.expert_used_count",
+                    MetaValue::U32(self.topk as u32),
+                ),
+                ("qwen35moe.expert_weights_norm", MetaValue::Bool(true)),
+                (
+                    "qwen35moe.attention.head_count",
+                    MetaValue::U32(n_head as u32),
+                ),
+                (
+                    "qwen35moe.attention.head_count_kv",
+                    MetaValue::U32(n_kv as u32),
+                ),
+                ("qwen35moe.attention.key_length", MetaValue::U32(hd as u32)),
+                (
+                    "qwen35moe.attention.value_length",
+                    MetaValue::U32(hd as u32),
+                ),
+                (
+                    "qwen35moe.attention.layer_norm_rms_epsilon",
+                    MetaValue::F32(self.eps),
+                ),
+                (
+                    "qwen35moe.rope.dimension_count",
+                    MetaValue::U32(self.rope_dim as u32),
+                ),
+                ("qwen35moe.rope.freq_base", MetaValue::F32(self.theta)),
+                (
+                    "qwen35moe.ssm.group_count",
+                    MetaValue::U32(self.dn_k_heads as u32),
+                ),
+                (
+                    "qwen35moe.ssm.time_step_rank",
+                    MetaValue::U32(self.dn_v_heads as u32),
+                ),
+                (
+                    "qwen35moe.ssm.state_size",
+                    MetaValue::U32(self.dn_k_dim as u32),
+                ),
+                ("qwen35moe.ssm.inner_size", MetaValue::U32(val as u32)),
+                ("qwen35moe.ssm.conv_kernel", MetaValue::U32(convk as u32)),
+                ("qwen35moe.full_attention_interval", MetaValue::U32(4)),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..self.vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![e as u64, self.vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![e as u64],
+                    self.out_norm.clone(),
+                ),
+            ];
+            for (i, l) in self.layers.iter().enumerate() {
+                let p = |n: &str| format!("blk.{i}.{n}");
+                owned.push((p("attn_norm.weight"), vec![e as u64], l.attn_norm.clone()));
+                if l.deltanet {
+                    owned.push((
+                        p("attn_qkv.weight"),
+                        vec![e as u64, conv_dim as u64],
+                        l.qkv.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_gate.weight"),
+                        vec![e as u64, val as u64],
+                        l.z.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_beta.weight"),
+                        vec![e as u64, self.dn_v_heads as u64],
+                        l.beta_w.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_alpha.weight"),
+                        vec![e as u64, self.dn_v_heads as u64],
+                        l.alpha_w.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d.weight"),
+                        vec![convk as u64, conv_dim as u64],
+                        l.conv.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_dt.bias"),
+                        vec![self.dn_v_heads as u64],
+                        l.dt_bias.clone(),
+                    ));
+                    owned.push((p("ssm_a"), vec![self.dn_v_heads as u64], l.ssm_a.clone()));
+                    owned.push((
+                        p("ssm_norm.weight"),
+                        vec![self.dn_v_dim as u64],
+                        l.dn_norm.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_out.weight"),
+                        vec![val as u64, e as u64],
+                        l.dn_out.clone(),
+                    ));
+                } else {
+                    owned.push((
+                        p("attn_q.weight"),
+                        vec![e as u64, (n_head * 2 * hd) as u64],
+                        l.wq.clone(),
+                    ));
+                    owned.push((
+                        p("attn_k.weight"),
+                        vec![e as u64, (n_kv * hd) as u64],
+                        l.wk.clone(),
+                    ));
+                    owned.push((
+                        p("attn_v.weight"),
+                        vec![e as u64, (n_kv * hd) as u64],
+                        l.wv.clone(),
+                    ));
+                    owned.push((
+                        p("attn_output.weight"),
+                        vec![(n_head * hd) as u64, e as u64],
+                        l.wo.clone(),
+                    ));
+                    owned.push((p("attn_q_norm.weight"), vec![hd as u64], l.q_norm.clone()));
+                    owned.push((p("attn_k_norm.weight"), vec![hd as u64], l.k_norm.clone()));
+                }
+                owned.push((p("ffn_norm.weight"), vec![e as u64], l.ffn_norm.clone()));
+                owned.push((
+                    p("ffn_gate_inp.weight"),
+                    vec![e as u64, n_expert as u64],
+                    l.router.clone(),
+                ));
+                owned.push((
+                    p("ffn_gate_inp_shexp.weight"),
+                    vec![e as u64, 1],
+                    l.shared_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_gate_exps.weight"),
+                    vec![e as u64, n_ff as u64, n_expert as u64],
+                    l.exp_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_up_exps.weight"),
+                    vec![e as u64, n_ff as u64, n_expert as u64],
+                    l.exp_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_down_exps.weight"),
+                    vec![n_ff as u64, e as u64, n_expert as u64],
+                    l.exp_down.clone(),
+                ));
+                owned.push((
+                    p("ffn_shexp_gate.weight"),
+                    vec![e as u64, ffs as u64],
+                    l.sh_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_shexp_up.weight"),
+                    vec![e as u64, ffs as u64],
+                    l.sh_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_shexp_down.weight"),
+                    vec![ffs as u64, e as u64],
+                    l.sh_down.clone(),
+                ));
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn qwen36_gguf_matches_a_reference_forward() {
+        let fixture = Qwen36Fixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-qwen36-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+
+        assert_eq!(model.cfg.arch, "qwen35moe");
+        assert_eq!(MoeConfig::rope_layout("qwen35moe"), RopeLayout::HalfSplit);
+        assert_eq!(model.cfg.dn_k_heads, fixture.dn_k_heads);
+        assert_eq!(model.cfg.dn_v_heads, fixture.dn_v_heads);
+        assert_eq!(model.cfg.dn_k_dim, fixture.dn_k_dim);
+        assert_eq!(model.cfg.dn_v_dim, fixture.dn_v_dim);
+        assert_eq!(model.cfg.dn_conv_k, fixture.conv_k);
+        assert!(model.layers[0].deltanet.is_some());
+        assert!(model.layers[1].deltanet.is_none());
+        assert_eq!(
+            model.dn_rec[0].len(),
+            fixture.dn_v_heads * fixture.dn_k_dim * fixture.dn_v_dim
+        );
+        assert_eq!(model.dn_rec[1].len(), 0);
+        assert_eq!(
+            model.conv[0].len(),
+            fixture.conv_dim() * (fixture.conv_k - 1)
+        );
 
         let want = fixture.forward(&[5, 1, 4]);
         assert_eq!(logits.len(), want.len());

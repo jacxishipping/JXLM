@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -63,6 +63,20 @@ a weightless per-head RMSNorm and an elementwise head gate, and layers
 alternate sliding-window attention (rope at the sliding theta) with full
 attention that has no rope at all. Its q/k rows are stored rope-interleaved and
 are un-permuted to HF order at load.
+
+Qwen3.5/3.6 is a hybrid stack: most layers are Gated DeltaNet linear
+attention and every `full_attention_interval`-th layer is gated full
+attention. A DeltaNet layer projects to a fused q/k/v (`attn_qkv`), a gate
+(`ssm_gate`), beta and a decay (`ssm_beta`, `ssm_alpha`), runs a causal
+depthwise conv of `ssm.conv_kernel` over the q/k/v stream, then a per-head
+delta rule on a `[head_k_dim, head_v_dim]` state: decay the state by
+`exp(ssm_a * softplus(alpha + dt))`, write `(v - k.S) * sigmoid(beta)` along
+k, read with q (q and k are L2-normalised with the eps inside the root, q
+scaled by `1/sqrt(k_dim)`), and finish with a gated RMSNorm (`silu` of the
+gate) before `ssm_out`. Its state and conv ring are carried across tokens;
+no KV cache and no rope. Attention layers store `[query | gate]` per head,
+apply per-head q/k RMSNorm over the query half, partial HalfSplit rope, and
+multiply the attention output by `sigmoid(gate)`.
 
 ## Building
 
