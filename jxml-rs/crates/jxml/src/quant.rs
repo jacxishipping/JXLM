@@ -253,6 +253,144 @@ pub fn dot_q6_k_q8(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
     acc
 }
 
+/// Dot of one row of Q2_K weights with a quantized activation vector.
+pub fn dot_q2_k_q8(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
+    const BS: usize = 256;
+    let mut acc = 0f32;
+    for bi in 0..n / BS {
+        let b = &src[bi * 84..];
+        let scales = &b[0..16];
+        let qs = &b[16..80];
+        let d = f16(u16le(b, 80));
+        let dmin = f16(u16le(b, 82));
+        let xq = &x.q[bi * BS..bi * BS + BS];
+        let xs = &x.sum16[bi * 16..bi * 16 + 16];
+        let xd = &x.d[bi * 8..bi * 8 + 8];
+        let mut s = 0f32;
+        for g in 0..16 {
+            let dl = d * (scales[g] & 0x0f) as f32;
+            let ml = dmin * (scales[g] >> 4) as f32;
+            let mut a = 0i32;
+            for j in 0..16 {
+                let i = g * 16 + j;
+                let sh = (i >> 5) & 3;
+                let q = ((qs[(i >> 7) * 32 + (i & 31)] >> (2 * sh)) & 3) as i32;
+                a += q * xq[i] as i32;
+            }
+            // 2-bit quants are unsigned: the min is subtracted once per value.
+            s += xd[g >> 1] * (dl * a as f32 - ml * xs[g] as f32);
+        }
+        acc += s;
+    }
+    acc
+}
+
+/// Dot of one row of Q3_K weights with a quantized activation vector.
+pub fn dot_q3_k_q8(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
+    const BS: usize = 256;
+    let mut acc = 0f32;
+    for bi in 0..n / BS {
+        let b = &src[bi * 110..];
+        let hm = &b[0..32];
+        let qs = &b[32..96];
+        let sc = &b[96..108];
+        let d = f16(u16le(b, 108));
+        let xq = &x.q[bi * BS..bi * BS + BS];
+        let xs = &x.sum16[bi * 16..bi * 16 + 16];
+        let xd = &x.d[bi * 8..bi * 8 + 8];
+        let mut s = 0f32;
+        for g in 0..16 {
+            let lo = if g < 8 { sc[g] & 0x0f } else { sc[g - 8] >> 4 };
+            let hi = (sc[8 + (g & 3)] >> (2 * (g >> 2))) & 3;
+            let sg = ((lo | (hi << 4)) as i32 - 32) as f32;
+            let mut a = 0i32;
+            for j in 0..16 {
+                let i = g * 16 + j;
+                let sh = (i >> 5) & 3;
+                let ql = ((qs[(i >> 7) * 32 + (i & 31)] >> (2 * sh)) & 3) as i32;
+                let hb = ((hm[i & 31] >> (i >> 5)) & 1) as i32;
+                // the mask inverts the top bit, so the 3-bit value has a
+                // zero point of 4
+                a += (ql | (hb << 2)) * xq[i] as i32;
+            }
+            s += xd[g >> 1] * sg * (a - 4 * xs[g]) as f32;
+        }
+        acc += d * s;
+    }
+    acc
+}
+
+/// Dot of one row of Q4_K weights with a quantized activation vector.
+pub fn dot_q4_k_q8(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
+    const BS: usize = 256;
+    let mut acc = 0f32;
+    for bi in 0..n / BS {
+        let b = &src[bi * 144..];
+        let d = f16(u16le(b, 0));
+        let dmin = f16(u16le(b, 2));
+        let scales = &b[4..16];
+        let qs = &b[16..144];
+        let xq = &x.q[bi * BS..bi * BS + BS];
+        let xs = &x.sum16[bi * 16..bi * 16 + 16];
+        let xd = &x.d[bi * 8..bi * 8 + 8];
+        let mut s = 0f32;
+        for p in 0..4 {
+            let q = &qs[p * 32..p * 32 + 32];
+            let (s0, m0) = q4_k_scale_min(scales, p * 2);
+            let (s1, m1) = q4_k_scale_min(scales, p * 2 + 1);
+            let d0 = d * s0 as f32 * xd[p * 2];
+            let d1 = d * s1 as f32 * xd[p * 2 + 1];
+            let n0 = dmin * m0 as f32 * xd[p * 2];
+            let n1 = dmin * m1 as f32 * xd[p * 2 + 1];
+            let (mut a0, mut a1) = (0i32, 0i32);
+            for l in 0..32 {
+                let v = q[l];
+                a0 += (v & 0x0f) as i32 * xq[p * 64 + l] as i32;
+                a1 += (v >> 4) as i32 * xq[p * 64 + 32 + l] as i32;
+            }
+            let i = p * 4;
+            s += d0 * a0 as f32 - n0 * (xs[i] + xs[i + 1]) as f32;
+            s += d1 * a1 as f32 - n1 * (xs[i + 2] + xs[i + 3]) as f32;
+        }
+        acc += s;
+    }
+    acc
+}
+
+/// Dot of one row of Q5_K weights with a quantized activation vector.
+pub fn dot_q5_k_q8(src: &[u8], x: &Q8Vec, n: usize) -> f32 {
+    const BS: usize = 256;
+    let mut acc = 0f32;
+    for bi in 0..n / BS {
+        let b = &src[bi * 176..];
+        let d = f16(u16le(b, 0));
+        let dmin = f16(u16le(b, 2));
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        let xq = &x.q[bi * BS..bi * BS + BS];
+        let xs = &x.sum16[bi * 16..bi * 16 + 16];
+        let xd = &x.d[bi * 8..bi * 8 + 8];
+        let mut s = 0f32;
+        for g in 0..8 {
+            let (sg, mg) = q4_k_scale_min(scales, g);
+            let dg = d * sg as f32 * xd[g];
+            let ng = dmin * mg as f32 * xd[g];
+            let q = &qs[(g >> 1) * 32..(g >> 1) * 32 + 32];
+            let sh = (g & 1) * 4;
+            let mut a = 0i32;
+            for j in 0..32 {
+                let hi = ((qh[j] >> g) & 1) << 4;
+                let v = ((q[j] >> sh) & 0x0f) | hi;
+                a += v as i32 * xq[g * 32 + j] as i32;
+            }
+            s += dg * a as f32 - ng * (xs[g * 2] + xs[g * 2 + 1]) as f32;
+        }
+        acc += s;
+    }
+    acc
+}
+
 /// Dot product of one f32 vector with `n` weights of `ty` stored at `src`.
 ///
 /// Computes the same value as dequantizing then calling `dot`, without
@@ -313,16 +451,23 @@ fn dot_q6_k(src: &[u8], x: &[f32], n: usize) -> f32 {
         let scales = &b[192..];
         let xb = &x[bi * BS..bi * BS + BS];
         let mut s = 0f32;
-        for l in 0..128 {
-            let is = l / 16;
-            let q1 = ((ql[l] & 0xf) | ((qh[l] & 3) << 4)) as i8 - 32;
-            let q2 = ((ql[l + 64] & 0xf) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
-            let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
-            let q4 = ((ql[l + 64] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
-            s += f16(u16le(scales, is)) * (q1 as f32 * xb[l]
-                + q2 as f32 * xb[l + 32]
-                + q3 as f32 * xb[l + 64]
-                + q4 as f32 * xb[l + 96]);
+        for h in 0..2 {
+            let o = h * 128;
+            let ql = &ql[h * 64..h * 64 + 64];
+            let qh = &qh[h * 32..h * 32 + 32];
+            let sc = &scales[h * 8..h * 8 + 8];
+            for l in 0..32 {
+                let is = l / 16;
+                let qh_v = qh[l] as u32;
+                let q1 = (((ql[l] & 0xf) as u32) | ((qh_v & 3) << 4)) as i32 - 32;
+                let q2 = (((ql[l + 32] & 0xf) as u32) | (((qh_v >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = (((ql[l] >> 4) as u32) | (((qh_v >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = (((ql[l + 32] >> 4) as u32) | (((qh_v >> 6) & 3) << 4)) as i32 - 32;
+                s += (sc[is] as i8) as f32 * q1 as f32 * xb[o + l]
+                    + (sc[is + 2] as i8) as f32 * q2 as f32 * xb[o + l + 32]
+                    + (sc[is + 4] as i8) as f32 * q3 as f32 * xb[o + l + 64]
+                    + (sc[is + 6] as i8) as f32 * q4 as f32 * xb[o + l + 96];
+            }
         }
         acc += f16(u16le(b, 208)) * s;
     }
@@ -581,19 +726,34 @@ mod tests {
             pseudo ^= pseudo << 5;
             (pseudo >> 3) as u8
         };
-        for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q6K] {
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q8_0,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+        ] {
             let n = 512;
             let bytes = ty.row_bytes(n);
             let mut src: Vec<u8> = (0..bytes).map(|_| rand_byte()).collect();
             // Random bytes would make the f16 block scales NaN/Inf; overwrite
             // them with finite values so the comparison is meaningful.
-            let (bsz, doff) = match ty {
-                GgmlType::Q4_0 => (18, 0),
-                GgmlType::Q8_0 => (34, 0),
-                _ => (210, 208),
+            let (bsz, doffs) = match ty {
+                GgmlType::Q4_0 => (18, vec![0]),
+                GgmlType::Q8_0 => (34, vec![0]),
+                GgmlType::Q6K => (210, vec![208]),
+                GgmlType::Q2K => (84, vec![80, 82]),
+                GgmlType::Q3K => (110, vec![108]),
+                GgmlType::Q4K => (144, vec![0, 2]),
+                GgmlType::Q5K => (176, vec![0, 2]),
+                _ => unreachable!(),
             };
             for blk in src.chunks_exact_mut(bsz) {
-                blk[doff..doff + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+                for &doff in &doffs {
+                    blk[doff..doff + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+                }
             }
             let mut ref_w = vec![0f32; n];
             dequantize(ty, &src, &mut ref_w);
@@ -602,6 +762,10 @@ mod tests {
                 GgmlType::Q4_0 => super::dot_q4_0_q8(&src, &xq, n),
                 GgmlType::Q8_0 => super::dot_q8_0_q8(&src, &xq, n),
                 GgmlType::Q6K => super::dot_q6_k_q8(&src, &xq, n),
+                GgmlType::Q2K => super::dot_q2_k_q8(&src, &xq, n),
+                GgmlType::Q3K => super::dot_q3_k_q8(&src, &xq, n),
+                GgmlType::Q4K => super::dot_q4_k_q8(&src, &xq, n),
+                GgmlType::Q5K => super::dot_q5_k_q8(&src, &xq, n),
                 _ => unreachable!(),
             };
             // Only the activations are rounded to int8, so the error is bounded
@@ -805,3 +969,70 @@ mod tests {
         assert_eq!(dst[128], -16.0);
     }
 }
+
+    #[test]
+    #[ignore = "micro-benchmark, run with --ignored --nocapture"]
+    fn bench_int8_vs_f32_dot() {
+        use std::time::Instant;
+        let mut pseudo = 0x1234_5678u32;
+        let mut rand_byte = move || {
+            pseudo ^= pseudo << 13;
+            pseudo ^= pseudo >> 17;
+            pseudo ^= pseudo << 5;
+            (pseudo & 0xff) as u8
+        };
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q6K,
+            GgmlType::Q2K,
+            GgmlType::Q3K,
+            GgmlType::Q4K,
+            GgmlType::Q5K,
+        ] {
+            let n = 4096;
+            let bytes = ty.row_bytes(n);
+            let mut src: Vec<u8> = (0..bytes).map(|_| rand_byte()).collect();
+            let (bsz, doffs) = match ty {
+                GgmlType::Q4_0 => (18, vec![0]),
+                GgmlType::Q6K => (210, vec![208]),
+                GgmlType::Q2K => (84, vec![80, 82]),
+                GgmlType::Q3K => (110, vec![108]),
+                GgmlType::Q4K => (144, vec![0, 2]),
+                GgmlType::Q5K => (176, vec![0, 2]),
+                _ => unreachable!(),
+            };
+            for blk in src.chunks_exact_mut(bsz) {
+                for &doff in &doffs {
+                    blk[doff..doff + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+                }
+            }
+            let x: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin()).collect();
+            let xq = Q8Vec::new(&x);
+            let mut w = vec![0f32; n];
+            dequantize(ty, &src, &mut w);
+            let iters = 2000;
+            let t0 = Instant::now();
+            let mut acc = 0f32;
+            for _ in 0..iters {
+                acc += dot_quant(ty, &src, &x, n);
+            }
+            let f32ns = t0.elapsed().as_nanos() as f64 / iters as f64;
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                acc += match ty {
+                    GgmlType::Q4_0 => dot_q4_0_q8(&src, &xq, n),
+                    GgmlType::Q6K => dot_q6_k_q8(&src, &xq, n),
+                    GgmlType::Q2K => dot_q2_k_q8(&src, &xq, n),
+                    GgmlType::Q3K => dot_q3_k_q8(&src, &xq, n),
+                    GgmlType::Q4K => dot_q4_k_q8(&src, &xq, n),
+                    GgmlType::Q5K => dot_q5_k_q8(&src, &xq, n),
+                    _ => unreachable!(),
+                };
+            }
+            let i8ns = t1.elapsed().as_nanos() as f64 / iters as f64;
+            println!(
+                "{ty:?}: f32 {f32ns:.0} ns, int8 {i8ns:.0} ns, speedup {:.2}x (acc {acc})",
+                f32ns / i8ns
+            );
+        }
+    }

@@ -14,7 +14,10 @@
 
 use crate::expert_store::{ExpertKind, ExpertKey, ExpertRef, ExpertStore, PlaneLoc};
 use crate::gguf::{GgmlType, GgufFile, MetaValue};
-use crate::quant::{dequantize, dot_q4_0_q8, dot_q6_k_q8, dot_q8_0_q8, dot_quant, Q8Vec};
+use crate::quant::{
+    dequantize, dot_q2_k_q8, dot_q3_k_q8, dot_q4_0_q8, dot_q4_k_q8, dot_q5_k_q8, dot_q6_k_q8,
+    dot_q8_0_q8, dot_quant, Q8Vec,
+};
 use std::io;
 use std::sync::Arc;
 
@@ -167,6 +170,10 @@ impl QMat {
                 GgmlType::Q4_0 => dot_q4_0_q8(src, &xq, self.cols),
                 GgmlType::Q8_0 => dot_q8_0_q8(src, &xq, self.cols),
                 GgmlType::Q6K => dot_q6_k_q8(src, &xq, self.cols),
+                GgmlType::Q2K => dot_q2_k_q8(src, &xq, self.cols),
+                GgmlType::Q3K => dot_q3_k_q8(src, &xq, self.cols),
+                GgmlType::Q4K => dot_q4_k_q8(src, &xq, self.cols),
+                GgmlType::Q5K => dot_q5_k_q8(src, &xq, self.cols),
                 _ => dot_quant(self.ty, src, x, self.cols),
             };
         };
