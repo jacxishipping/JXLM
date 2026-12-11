@@ -53,6 +53,9 @@ pub struct MoeConfig {
     /// logits are capped to `softcap * tanh(x / softcap)` when non-zero
     /// (`final_logit_softcapping`)
     pub logit_softcap: f32,
+    /// routed expert outputs are scaled by this before the shared expert is
+    /// added (`expert_weights_scale`)
+    pub routed_scale: f32,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -60,7 +63,14 @@ pub struct MoeConfig {
 /// All of them follow the llama.cpp tensor naming (`blk.N.attn_q.weight`,
 /// `blk.N.ffn_gate_exps.weight`, ...), so the loader is shared and only the
 /// per-architecture details differ.
-const SUPPORTED_ARCHS: &[&str] = &["glm-dsa", "flint", "olmoe", "qwen3", "qwen3moe"];
+const SUPPORTED_ARCHS: &[&str] = &[
+    "glm-dsa",
+    "flint",
+    "mistral-large4",
+    "olmoe",
+    "qwen3",
+    "qwen3moe",
+];
 
 /// Architectures upstream colibri handles that JXML cannot run yet, with the
 /// mechanism each one needs. They are refused by name instead of failing on a
@@ -71,7 +81,6 @@ fn unsupported_reason(arch: &str) -> Option<&'static str> {
         "muse-spark" => "latent MoE, weightless post-norms and gated residuals",
         "lfm3" => "short-convolution layers beside attention",
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
-        "mistral-large4" => "MLA with cross-layer KV sharing, SSMax and per-layer NoPE rope",
         "kimi-k3" => "Kimi delta attention",
         "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
         "mimo2" => "its attention variant",
@@ -176,6 +185,10 @@ impl MoeConfig {
                 .get_meta(&p("final_logit_softcapping"))
                 .and_then(|v| v.as_f32())
                 .unwrap_or(0.0),
+            routed_scale: g
+                .get_meta(&p("expert_weights_scale"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0),
         })
     }
 }
@@ -442,6 +455,54 @@ impl Rope {
         }
     }
 
+    /// YaRN-scaled rope (`rope.scaling.type` "yarn"): the slowest pairs keep
+    /// their spacing, the fastest ones are stretched by `factor`, with a ramp
+    /// between `beta_fast` and `beta_slow` (transformers'
+    /// `_compute_yarn_parameters`, truncate on).
+    pub fn yarn(
+        dim: usize,
+        theta: f32,
+        factor: f32,
+        orig_ctx: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+        layout: RopeLayout,
+    ) -> Self {
+        // the correction range comes from the rotation each pair covers, in
+        // context-length units; f64 keeps the floor/ceil on the same side of
+        // the boundary as the reference
+        let corr = |rot: f32| {
+            (dim as f64 * (orig_ctx as f64 / (rot as f64 * 2.0 * std::f64::consts::PI)).ln())
+                / (2.0 * (theta as f64).ln())
+        };
+        let low = corr(beta_fast).floor().max(0.0) as f32;
+        let mut high = corr(beta_slow).ceil().min(dim as f64 - 1.0) as f32;
+        if low == high {
+            high += 0.001;
+        }
+        let inv_freq = (0..dim / 2)
+            .map(|i| {
+                let ramp = ((i as f32 - low) / (high - low)).clamp(0.0, 1.0);
+                let pos = theta.powf((2 * i) as f32 / dim as f32);
+                let extra = 1.0 - ramp;
+                (1.0 / (factor * pos)) * (1.0 - extra) + (1.0 / pos) * extra
+            })
+            .collect();
+        Self {
+            dim,
+            inv_freq,
+            layout,
+        }
+    }
+
+    /// Divide each pair's frequency by a learned factor, one entry per pair
+    /// (mistral-large4's `rope_freqs.weight`, which holds exp(-alpha)).
+    pub fn scale_freqs(&mut self, factors: &[f32]) {
+        for (f, s) in self.inv_freq.iter_mut().zip(factors) {
+            *f /= s;
+        }
+    }
+
     /// Rotated width, in elements per head.
     pub fn dim(&self) -> usize {
         self.dim
@@ -557,8 +618,10 @@ pub struct Mla {
     pub q_a: Option<QMat>,
     pub q_a_norm: Option<Vec<f32>>,
     pub q_b: QMat,
-    pub kv_a: QMat,
-    pub kv_a_norm: Vec<f32>,
+    /// producer of the latent; absent in a layer that reads another layer's
+    /// cache (`attention.kv_source_map`)
+    pub kv_a: Option<QMat>,
+    pub kv_a_norm: Option<Vec<f32>>,
     /// [n_head * qk_nope, kv_lora] f32, rows grouped by head
     pub k_b: Vec<f32>,
     /// [n_head * v_head, kv_lora] f32, rows grouped by head
@@ -566,12 +629,20 @@ pub struct Mla {
     /// [n_embd, n_head * v_head]
     pub o: QMat,
     pub qk_nope: usize,
+    /// rotated width of this layer's key: 0 on a NoPE layer, whose whole key
+    /// is unrotated
     pub qk_rope: usize,
     pub kv_lora: usize,
     pub v_head: usize,
+    /// per-head query scale `s * ln(pos + 1) + b` applied after rope
+    /// (mistral-large4's SSMax)
+    pub ssmax: Option<(Vec<f32>, Vec<f32>)>,
+    /// layer whose latent and roped key this one reads instead of computing
+    /// its own (mistral-large4's shared KV)
+    pub kv_source: Option<usize>,
     /// rope over `qk_rope`, applied to the tail of each query head and to the
-    /// whole shared key
-    pub rope: Rope,
+    /// whole shared key; `None` on a NoPE layer
+    pub rope: Option<Rope>,
 }
 
 pub struct Layer {
@@ -816,9 +887,56 @@ impl MoeModel {
         let windows = per_layer_usize(&g, &mp("attention.sliding_window"), cfg.n_layer);
         let rope_pattern = per_layer_bool(&g, &mp("attention.rope_pattern"), cfg.n_layer);
         let rope_dims = per_layer_usize(&g, &mp("rope.dimension_count"), cfg.n_layer);
+        // a layer may read another layer's KV latent instead of its own
+        // (mistral-large4's shared KV); the source is always earlier
+        let kv_source_map = per_layer_usize(&g, &mp("attention.kv_source_map"), cfg.n_layer);
         let theta_swa = g
             .get_meta(&mp("rope.freq_base_swa"))
             .and_then(|v| v.as_f32());
+        // RoPE frequencies: YaRN scaling (`rope.scaling.*`) and a learned
+        // factor per pair (`rope_freqs.weight`, exp(-alpha)).
+        let yarn = if g
+            .get_meta(&mp("rope.scaling.type"))
+            .and_then(|v| v.as_str())
+            == Some("yarn")
+        {
+            let factor = g
+                .get_meta(&mp("rope.scaling.factor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0);
+            let orig = g
+                .get_meta(&mp("rope.scaling.original_context_length"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let beta_fast = g
+                .get_meta(&mp("rope.scaling.yarn_beta_fast"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(32.0);
+            let beta_slow = g
+                .get_meta(&mp("rope.scaling.yarn_beta_slow"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0);
+            (factor > 1.0 && orig > 0).then_some((factor, orig, beta_fast, beta_slow))
+        } else {
+            None
+        };
+        let rope_freqs = if g.tensor("rope_freqs.weight").is_some() {
+            Some(load_tensor_f32(&g, "rope_freqs.weight")?.1)
+        } else {
+            None
+        };
+        let make_rope = |dim: usize, theta: f32| -> Rope {
+            let mut r = match yarn {
+                Some((factor, orig, beta_fast, beta_slow)) => {
+                    Rope::yarn(dim, theta, factor, orig, beta_fast, beta_slow, rope_layout)
+                }
+                None => Rope::new(dim, theta, rope_layout),
+            };
+            if let Some(f) = rope_freqs.as_ref().filter(|f| f.len() * 2 == dim) {
+                r.scale_freqs(f);
+            }
+            r
+        };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         // A trailing NextN/MTP block is trained for speculative decoding, not
         // part of the trunk, and colibri drops it when the file holds it.
@@ -927,21 +1045,37 @@ impl MoeModel {
                 }
                 Ok(Some(load_tensor_f32(&g, &p(name))?.1))
             };
-            let ffn = |prefix: &str| -> io::Result<Option<Ffn>> {
-                if g.tensor(&p(&format!("{prefix}_gate.weight"))).is_none() {
+            let ffn_named = |gate: &str, up: &str, down: &str| -> io::Result<Option<Ffn>> {
+                if g.tensor(&p(gate)).is_none() {
                     return Ok(None);
                 }
                 Ok(Some(Ffn {
-                    gate: Weights::Resident(load_qmat(&g, &p(&format!("{prefix}_gate.weight")))?),
-                    up: Weights::Resident(load_qmat(&g, &p(&format!("{prefix}_up.weight")))?),
-                    down: Weights::Resident(load_qmat(&g, &p(&format!("{prefix}_down.weight")))?),
+                    gate: Weights::Resident(load_qmat(&g, &p(gate))?),
+                    up: Weights::Resident(load_qmat(&g, &p(up))?),
+                    down: Weights::Resident(load_qmat(&g, &p(down))?),
                 }))
+            };
+            let ffn = |prefix: &str| -> io::Result<Option<Ffn>> {
+                ffn_named(
+                    &format!("{prefix}_gate.weight"),
+                    &format!("{prefix}_up.weight"),
+                    &format!("{prefix}_down.weight"),
+                )
             };
             // `ffn_gate/up/down` is the whole FFN of a dense layer;
             // `ffn_*_shexp` is the shared expert, which some families store
             // under the plain name instead.
             let plain = ffn("ffn")?;
-            let shexp = ffn("ffn_shexp")?;
+            // the shared expert is `ffn_shexp_*` in most families and
+            // `ffn_*_shexp` in mistral-large4
+            let shexp = match ffn("ffn_shexp")? {
+                Some(s) => Some(s),
+                None => ffn_named(
+                    "ffn_gate_shexp.weight",
+                    "ffn_up_shexp.weight",
+                    "ffn_down_shexp.weight",
+                )?,
+            };
             let (shared, dense) = if has_router {
                 (shexp.or(plain), None)
             } else {
@@ -970,7 +1104,10 @@ impl MoeModel {
             } else {
                 None
             };
-            if !has_router && dense.is_none() {
+            // a hidden layer always has an FFN; only the last of a model with
+            // a Multi-Token-Prediction head (mistral-large4) can be FFN-free,
+            // since that head is the only thing it carries
+            if !has_router && dense.is_none() && l + 1 != n_layer {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("layer {l}: neither experts nor a dense FFN"),
@@ -1004,10 +1141,26 @@ impl MoeModel {
             } else {
                 cfg.rope_theta
             };
-            let rope = (rotary && rope_dim >= 2).then(|| Rope::new(rope_dim, theta, rope_layout));
+            let rope = (rotary && rope_dim >= 2).then(|| make_rope(rope_dim, theta));
             // MLA stores one shared KV latent instead of per-head k/v, so it
-            // replaces the whole plain attention block.
-            let mla = if g.tensor(&p("attn_kv_a_mqa.weight")).is_some() {
+            // replaces the whole plain attention block. A layer that reads
+            // another layer's latent has no kv_a of its own but is still MLA.
+            let kv_src = kv_source_map
+                .as_ref()
+                .and_then(|m| m.get(l).copied())
+                .filter(|&s| s != l);
+            if let Some(s) = kv_src {
+                if s >= l {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: attention.kv_source_map reads layer {s}, \
+                             which is not an earlier layer"
+                        ),
+                    ));
+                }
+            }
+            let mla = if g.tensor(&p("attn_kv_a_mqa.weight")).is_some() || kv_src.is_some() {
                 let meta_usize = |key: &str| -> io::Result<usize> {
                     g.get_meta(&mp(key))
                         .and_then(|v| v.as_u64())
@@ -1020,7 +1173,13 @@ impl MoeModel {
                         })
                 };
                 let kv_lora = meta_usize("attention.kv_lora_rank")?;
-                let qk_rope = meta_usize("rope.dimension_count")?;
+                // a NoPE layer has no rotary part at all: its whole key is
+                // the unrotated one, and the query head stays as wide
+                let qk_rope = if rotary {
+                    meta_usize("rope.dimension_count")?
+                } else {
+                    0
+                };
                 // key_length_mla is the whole MLA key width, the unrotated part
                 // plus the rotated one
                 let qk_head = meta_usize("attention.key_length_mla")?;
@@ -1034,19 +1193,27 @@ impl MoeModel {
                     )
                 })?;
                 let v_head = meta_usize("attention.value_length_mla")?;
-                let kv_a = load_qmat(&g, &p("attn_kv_a_mqa.weight"))?;
-                if kv_a.rows != kv_lora + qk_rope || kv_a.cols != cfg.n_embd {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "layer {l}: attn_kv_a_mqa is {}x{}, expected {}x{}",
-                            kv_a.rows,
-                            kv_a.cols,
-                            kv_lora + qk_rope,
-                            cfg.n_embd
-                        ),
-                    ));
-                }
+                let (kv_a, kv_a_norm) = if kv_src.is_none() {
+                    let kv_a = load_qmat(&g, &p("attn_kv_a_mqa.weight"))?;
+                    if kv_a.rows != kv_lora + qk_rope || kv_a.cols != cfg.n_embd {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: attn_kv_a_mqa is {}x{}, expected {}x{}",
+                                kv_a.rows,
+                                kv_a.cols,
+                                kv_lora + qk_rope,
+                                cfg.n_embd
+                            ),
+                        ));
+                    }
+                    (
+                        Some(kv_a),
+                        Some(load_tensor_f32(&g, &p("attn_kv_a_norm.weight"))?.1),
+                    )
+                } else {
+                    (None, None)
+                };
                 let q_a = if g.tensor(&p("attn_q_a.weight")).is_some() {
                     Some(load_qmat(&g, &p("attn_q_a.weight"))?)
                 } else {
@@ -1094,12 +1261,41 @@ impl MoeModel {
                     cfg.n_head * v_head,
                     (o.rows, o.cols),
                 )?;
+                // per-head query scale, applied after rope (mistral-large4)
+                let ssmax = match (
+                    g.tensor(&p("attn_ssmax.weight")),
+                    g.tensor(&p("attn_ssmax.bias")),
+                ) {
+                    (Some(_), Some(_)) => {
+                        let s = load_tensor_f32(&g, &p("attn_ssmax.weight"))?.1;
+                        let b = load_tensor_f32(&g, &p("attn_ssmax.bias"))?.1;
+                        if s.len() != cfg.n_head || b.len() != cfg.n_head {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "layer {l}: attn_ssmax has {}/{} entries, expected {}",
+                                    s.len(),
+                                    b.len(),
+                                    cfg.n_head
+                                ),
+                            ));
+                        }
+                        Some((s, b))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("layer {l}: attn_ssmax needs both weight and bias"),
+                        ))
+                    }
+                };
                 Some(Mla {
                     q_a,
                     q_a_norm: optional_vec("attn_q_a_norm.weight")?,
                     q_b,
                     kv_a,
-                    kv_a_norm: load_tensor_f32(&g, &p("attn_kv_a_norm.weight"))?.1,
+                    kv_a_norm,
                     k_b: k_b.data,
                     v_b: v_b.data,
                     o,
@@ -1107,11 +1303,38 @@ impl MoeModel {
                     qk_rope,
                     kv_lora,
                     v_head,
-                    rope: Rope::new(qk_rope, cfg.rope_theta, rope_layout),
+                    ssmax,
+                    kv_source: kv_src,
+                    rope: (qk_rope >= 2).then(|| make_rope(qk_rope, cfg.rope_theta)),
                 })
             } else {
                 None
             };
+            // A shared-KV layer reads its source's cached rows as they are,
+            // so the two must agree on the roped key width.
+            if let (Some(src), Some(m)) = (kv_src, &mla) {
+                let src_mla = layers
+                    .get(src)
+                    .and_then(|l: &Layer| l.mla.as_ref())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: attention.kv_source_map reads layer {src}, \
+                                 which is not an MLA layer"
+                            ),
+                        )
+                    })?;
+                if m.qk_rope > 0 && src_mla.qk_rope != m.qk_rope {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: reads layer {src}'s KV cache, but their roped keys are {} and {} wide",
+                            src_mla.qk_rope, m.qk_rope
+                        ),
+                    ));
+                }
+            }
             // An MLA layer has no plain q/k/v/output projections: its
             // attention lives in the `Mla` above, so the slots get stubs.
             let stub = || QMat::new(1, 1, GgmlType::F32, vec![0u8; 4]);
@@ -1294,6 +1517,21 @@ impl MoeModel {
                 h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
             }
             if let Some(m) = &layer.mla {
+                // a shared-KV layer reads another layer's latent and roped
+                // key: its source is always earlier, so this forward pass has
+                // already written the rows for these positions
+                if let Some(src) = m.kv_source {
+                    let (before, rest) = self.kv.split_at_mut(li);
+                    let (dl, dr) = &mut rest[0];
+                    let (sl, sr) = &before[src];
+                    let lo = pos0 * m.kv_lora;
+                    dl[lo..lo + batch * m.kv_lora].copy_from_slice(&sl[lo..lo + batch * m.kv_lora]);
+                    if m.qk_rope > 0 {
+                        let lo = pos0 * m.qk_rope;
+                        dr[lo..lo + batch * m.qk_rope]
+                            .copy_from_slice(&sr[lo..lo + batch * m.qk_rope]);
+                    }
+                }
                 mla_forward(&self.cfg, &mut self.kv[li], m, &h, &mut x, batch, pos0);
                 self.forward_ffn_layer(layer, &mut x, batch)?;
                 continue;
@@ -1485,7 +1723,9 @@ impl MoeModel {
                     1.0
                 };
                 for &e in top {
-                    groups[e].push((b, logits[e] / wsum));
+                    // `expert_weights_scale` scales the routed contribution
+                    // after renormalisation (mistral-large4)
+                    groups[e].push((b, cfg.routed_scale * logits[e] / wsum));
                 }
             }
             let parts: Vec<Vec<f32>> = {
@@ -1592,29 +1832,42 @@ fn mla_forward(
     m.q_b.matmul(&qr, &mut q, batch);
     for b in 0..batch {
         let pos = pos0 + b;
-        m.rope.apply_at(
-            &mut q[b * q_dim..(b + 1) * q_dim],
-            n_head,
-            nope + n_rope,
-            pos,
-            nope,
-        );
+        let qb = &mut q[b * q_dim..(b + 1) * q_dim];
+        // a NoPE layer has no rotary part at all (`m.rope` is None)
+        if let Some(rope) = &m.rope {
+            rope.apply_at(qb, n_head, nope + n_rope, pos, nope);
+        }
+        // SSMax: a per-head scale that grows with the position
+        if let Some((s, bias)) = &m.ssmax {
+            let lp = (pos as f32 + 1.0).ln();
+            for hh in 0..n_head {
+                let g = s[hh] * lp + bias[hh];
+                for v in &mut qb[hh * (nope + n_rope)..(hh + 1) * (nope + n_rope)] {
+                    *v *= g;
+                }
+            }
+        }
     }
 
-    // key/value latent, shared by all heads
-    let comp_dim = kv_lora + n_rope;
-    let mut comp = vec![0f32; batch * comp_dim];
-    m.kv_a.matmul(h, &mut comp, batch);
-    {
+    // key/value latent, shared by all heads; a layer that reads another
+    // layer's cache (`kv_source`) has already had its rows copied in
+    if let (Some(kv_a), Some(kv_a_norm)) = (&m.kv_a, &m.kv_a_norm) {
+        let comp_dim = kv_lora + n_rope;
+        let mut comp = vec![0f32; batch * comp_dim];
+        kv_a.matmul(h, &mut comp, batch);
         let (latent, roped) = kv;
         for b in 0..batch {
             let pos = pos0 + b;
             let c = &comp[b * comp_dim..(b + 1) * comp_dim];
-            let l = rmsnorm(&c[..kv_lora], &m.kv_a_norm, cfg.rms_eps);
+            let l = rmsnorm(&c[..kv_lora], kv_a_norm, cfg.rms_eps);
             latent[pos * kv_lora..(pos + 1) * kv_lora].copy_from_slice(&l);
-            let mut r = c[kv_lora..].to_vec();
-            m.rope.apply_at(&mut r, 1, n_rope, pos, 0);
-            roped[pos * n_rope..(pos + 1) * n_rope].copy_from_slice(&r);
+            if n_rope > 0 {
+                let mut r = c[kv_lora..].to_vec();
+                if let Some(rope) = &m.rope {
+                    rope.apply_at(&mut r, 1, n_rope, pos, 0);
+                }
+                roped[pos * n_rope..(pos + 1) * n_rope].copy_from_slice(&r);
+            }
         }
     }
 
@@ -1747,6 +2000,7 @@ mod tests {
             router_sigmoid: false,
             logit_scale: 1.0,
             logit_softcap: 0.0,
+            routed_scale: 1.0,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -3009,6 +3263,574 @@ mod tests {
         assert_eq!(model.layers.len(), 1);
         assert_eq!(model.kv.len(), 1);
         let want = MlaFixture::new().forward(&[5, 1, 4]);
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    /// One layer of the mistral-large4 fixture.
+    struct MistralLayer {
+        /// the layer rotates its query/key tail (`attention.rope_pattern`)
+        rotary: bool,
+        /// the layer reads an earlier layer's KV latent
+        shared: bool,
+        attn_norm: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        q_a: Vec<f32>,
+        q_a_norm: Vec<f32>,
+        q_b: Vec<f32>,
+        /// empty on the reader: `attn_kv_a_mqa`/`attn_kv_a_norm` only exist on
+        /// the layer that produces the latent
+        kv_a: Vec<f32>,
+        kv_a_norm: Vec<f32>,
+        k_b: Vec<f32>,
+        v_b: Vec<f32>,
+        o: Vec<f32>,
+        /// `attn_ssmax.weight` and `.bias`
+        ssmax: (Vec<f32>, Vec<f32>),
+        router: Vec<f32>,
+        experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        shared_expert: (Vec<f32>, Vec<f32>, Vec<f32>),
+    }
+
+    /// A tiny mistral-large4 model: MLA with SSMax, a NoPE layer that reads
+    /// the previous layer's KV latent, YaRN rope with learned per-pair
+    /// frequencies, and a scaled MoE FFN with a shared expert.
+    struct MistralFixture {
+        n_embd: usize,
+        n_head: usize,
+        nope: usize,
+        rope: usize,
+        kv_lora: usize,
+        v_head: usize,
+        q_rank: usize,
+        n_ff: usize,
+        n_expert: usize,
+        n_used: usize,
+        vocab: usize,
+        eps: f32,
+        theta: f32,
+        /// `rope.scaling`: factor, original context, beta_fast, beta_slow
+        yarn: (f32, usize, f32, f32),
+        /// `rope_freqs.weight`, one learned factor per rope pair
+        freqs: Vec<f32>,
+        routed_scale: f32,
+        /// `final_logit_softcapping`: logits are `c * tanh(z / c)`
+        softcap: f32,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<MistralLayer>,
+    }
+
+    impl MistralFixture {
+        fn new() -> Self {
+            let (n_embd, n_head, nope, rope, kv_lora, v_head, q_rank) = (8, 2, 2, 4, 4, 2, 6);
+            let (n_ff, n_expert, n_used, vocab) = (6, 3, 2, 6);
+            let mut r = Lcg(0x7a11_9c4d);
+            let mut layers = Vec::new();
+            for l in 0..2 {
+                let kv = l == 0;
+                // a NoPE layer keeps the whole key width, just unrotated
+                let nope_l = if kv { nope } else { nope + rope };
+                layers.push(MistralLayer {
+                    rotary: kv,
+                    shared: !kv,
+                    attn_norm: r.unit(n_embd),
+                    ffn_norm: r.unit(n_embd),
+                    q_a: r.vec(q_rank * n_embd, 0.4),
+                    q_a_norm: r.unit(q_rank),
+                    q_b: r.vec(n_head * (nope + rope) * q_rank, 0.4),
+                    kv_a: if kv {
+                        r.vec((kv_lora + rope) * n_embd, 0.4)
+                    } else {
+                        Vec::new()
+                    },
+                    kv_a_norm: if kv { r.unit(kv_lora) } else { Vec::new() },
+                    k_b: r.vec(n_head * nope_l * kv_lora, 0.4),
+                    v_b: r.vec(n_head * v_head * kv_lora, 0.4),
+                    o: r.vec(n_embd * n_head * v_head, 0.4),
+                    ssmax: (
+                        (0..n_head).map(|_| 0.5 + r.next()).collect(),
+                        (0..n_head).map(|_| (r.next() - 0.5) * 0.4).collect(),
+                    ),
+                    router: r.vec(n_expert * n_embd, 0.5),
+                    experts: (0..n_expert)
+                        .map(|_| {
+                            (
+                                r.vec(n_ff * n_embd, 0.4),
+                                r.vec(n_ff * n_embd, 0.4),
+                                r.vec(n_embd * n_ff, 0.4),
+                            )
+                        })
+                        .collect(),
+                    shared_expert: (
+                        r.vec(n_ff * n_embd, 0.4),
+                        r.vec(n_ff * n_embd, 0.4),
+                        r.vec(n_embd * n_ff, 0.4),
+                    ),
+                });
+            }
+            Self {
+                n_embd,
+                n_head,
+                nope,
+                rope,
+                kv_lora,
+                v_head,
+                q_rank,
+                n_ff,
+                n_expert,
+                n_used,
+                vocab,
+                eps: 1e-5,
+                theta: 10_000.0,
+                // the correction range then covers pair 0 only, so the ramp
+                // leaves pair 0 unscaled and stretches pair 1 by the factor
+                yarn: (4.0, 16, 32.0, 1.0),
+                freqs: vec![1.25, 0.8],
+                routed_scale: 2.5,
+                softcap: 5.0,
+                embd: r.vec(vocab * n_embd, 0.5),
+                out_norm: r.unit(n_embd),
+                layers,
+            }
+        }
+
+        /// YaRN-scaled frequencies divided by the learned factors, computed
+        /// in f64 like transformers' `_compute_yarn_parameters`.
+        fn inv_freqs(&self) -> Vec<f32> {
+            let (factor, orig, beta_fast, beta_slow) = self.yarn;
+            let dim = self.rope;
+            let theta = self.theta as f64;
+            let corr = |rot: f64| {
+                (dim as f64 * (orig as f64 / (rot * 2.0 * std::f64::consts::PI)).ln())
+                    / (2.0 * theta.ln())
+            };
+            let low = corr(beta_fast as f64).floor().max(0.0);
+            let mut high = corr(beta_slow as f64).ceil().min(dim as f64 - 1.0);
+            if low == high {
+                high += 0.001;
+            }
+            (0..dim / 2)
+                .map(|i| {
+                    let ramp = ((i as f64 - low) / (high - low)).clamp(0.0, 1.0);
+                    let pos = theta.powf((2 * i) as f64 / dim as f64);
+                    let inv = (1.0 / (factor as f64 * pos)) * ramp + (1.0 / pos) * (1.0 - ramp);
+                    (inv / self.freqs[i] as f64) as f32
+                })
+                .collect()
+        }
+
+        /// Interleaved rope over a whole slice, at these frequencies.
+        fn apply_rope(&self, x: &mut [f32], pos: usize) {
+            for (i, inv) in self.inv_freqs().iter().enumerate() {
+                let (s, c) = (inv * pos as f32).sin_cos();
+                let (a, b) = (x[2 * i], x[2 * i + 1]);
+                x[2 * i] = a * c - b * s;
+                x[2 * i + 1] = b * c + a * s;
+            }
+        }
+
+        /// Naive single-token-at-a-time causal forward written from the
+        /// maths, not from `forward_tokens`.
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (e, n_head, nope, rope, kv_lora, v_head) = (
+                self.n_embd,
+                self.n_head,
+                self.nope,
+                self.rope,
+                self.kv_lora,
+                self.v_head,
+            );
+            let (n_ff, n_expert, n_used, eps) = (self.n_ff, self.n_expert, self.n_used, self.eps);
+            let hd = nope + rope;
+            // the scale covers the whole key width, rotated or not
+            let scale = 1.0 / (hd as f32).sqrt();
+            // per layer, the latent and roped key of every position so far
+            let mut lats: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.layers.len()];
+            let mut rots: Vec<Vec<Vec<f32>>> = vec![Vec::new(); self.layers.len()];
+            let mut last = vec![0f32; e];
+            for (pos, &t) in tokens.iter().enumerate() {
+                let mut x = self.embd[t as usize * e..(t as usize + 1) * e].to_vec();
+                for (li, layer) in self.layers.iter().enumerate() {
+                    // --- MLA attention: SSMax, optional rope, shared KV ---
+                    let h = rmsnorm(&x, &layer.attn_norm, eps);
+                    let qr = rmsnorm(&matvec(&layer.q_a, &h, self.q_rank), &layer.q_a_norm, eps);
+                    let mut q = matvec(&layer.q_b, &qr, n_head * hd);
+                    for hh in 0..n_head {
+                        let head = &mut q[hh * hd..(hh + 1) * hd];
+                        // a NoPE layer leaves its whole query head unrotated
+                        if layer.rotary {
+                            self.apply_rope(&mut head[nope..], pos);
+                        }
+                        // SSMax, after rope: a per-head scale growing with pos
+                        let g = layer.ssmax.0[hh] * (pos as f32 + 1.0).ln() + layer.ssmax.1[hh];
+                        for v in head.iter_mut() {
+                            *v *= g;
+                        }
+                    }
+                    if !layer.shared {
+                        let comp = matvec(&layer.kv_a, &h, kv_lora + rope);
+                        lats[li].push(rmsnorm(&comp[..kv_lora], &layer.kv_a_norm, eps));
+                        let mut r = comp[kv_lora..].to_vec();
+                        self.apply_rope(&mut r, pos);
+                        rots[li].push(r);
+                    }
+                    // the reader owns no kv_a: it sees exactly the source
+                    // layer's rows (`attention.kv_source_map` is [0, 0])
+                    let src = if layer.shared { 0 } else { li };
+                    if layer.shared {
+                        let (lat, rot) = (lats[src][pos].clone(), rots[src][pos].clone());
+                        lats[li].push(lat);
+                        rots[li].push(rot);
+                    }
+                    let mut attn = vec![0f32; n_head * v_head];
+                    // the absorbed key width: the full head on a NoPE layer,
+                    // whose k_b covers the unrotated tail too
+                    let nope_l = if layer.rotary { nope } else { nope + rope };
+                    for hh in 0..n_head {
+                        let qh = &q[hh * hd..(hh + 1) * hd];
+                        let qabs: Vec<f32> = (0..kv_lora)
+                            .map(|a| {
+                                (0..nope_l)
+                                    .map(|d| qh[d] * layer.k_b[(hh * nope_l + d) * kv_lora + a])
+                                    .sum()
+                            })
+                            .collect();
+                        // a NoPE layer's key is entirely absorbed: `k_b`
+                        // spans its full head and there is no rope term
+                        let qrot: &[f32] = if layer.rotary { &qh[nope..] } else { &[] };
+                        let mut scores: Vec<f32> = (0..=pos)
+                            .map(|tt| {
+                                let r = if qrot.is_empty() {
+                                    0.0
+                                } else {
+                                    dot(qrot, &rots[src][tt])
+                                };
+                                (dot(&qabs, &lats[src][tt]) + r) * scale
+                            })
+                            .collect();
+                        softmax(&mut scores);
+                        let mut clat = vec![0f32; kv_lora];
+                        for (tt, &w) in scores.iter().enumerate() {
+                            for (c, &l) in clat.iter_mut().zip(&lats[src][tt]) {
+                                *c += w * l;
+                            }
+                        }
+                        for j in 0..v_head {
+                            let row = (hh * v_head + j) * kv_lora;
+                            attn[hh * v_head + j] = dot(&layer.v_b[row..][..kv_lora], &clat);
+                        }
+                    }
+                    let o = matvec(&layer.o, &attn, e);
+                    for (xi, oi) in x.iter_mut().zip(&o) {
+                        *xi += oi;
+                    }
+
+                    // --- MoE FFN: softmax router, top-k renormalised, the
+                    // routed sum scaled, plus the always-on shared expert ---
+                    let h2 = rmsnorm(&x, &layer.ffn_norm, eps);
+                    let mut scores = matvec(&layer.router, &h2, n_expert);
+                    softmax(&mut scores);
+                    let mut order: Vec<usize> = (0..n_expert).collect();
+                    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+                    let top = &order[..n_used];
+                    let wsum: f32 = top.iter().map(|&i| scores[i]).sum();
+                    let mut ff = vec![0f32; e];
+                    for &i in top {
+                        let (wg, wu, wd) = &layer.experts[i];
+                        let g = matvec(wg, &h2, n_ff);
+                        let u = matvec(wu, &h2, n_ff);
+                        let gu: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                        let d = matvec(wd, &gu, e);
+                        for (o, d) in ff.iter_mut().zip(d) {
+                            *o += self.routed_scale * scores[i] / wsum * d;
+                        }
+                    }
+                    let (wg, wu, wd) = &layer.shared_expert;
+                    let g = matvec(wg, &h2, n_ff);
+                    let u = matvec(wu, &h2, n_ff);
+                    let gu: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                    let d = matvec(wd, &gu, e);
+                    for (o, d) in ff.iter_mut().zip(d) {
+                        *o += d;
+                    }
+                    for (xi, fi) in x.iter_mut().zip(&ff) {
+                        *xi += fi;
+                    }
+                }
+                last = x;
+            }
+            let h = rmsnorm(&last, &self.out_norm, eps);
+            let mut z = matvec(&self.embd, &h, self.vocab);
+            for l in &mut z {
+                *l = self.softcap * (*l / self.softcap).tanh();
+            }
+            z
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            use MetaValue::*;
+            let arch = "mistral-large4";
+            let (e, nh, nope, rope, kvl, vh, q) = (
+                self.n_embd,
+                self.n_head,
+                self.nope,
+                self.rope,
+                self.kv_lora,
+                self.v_head,
+                self.q_rank,
+            );
+            let (ff, ne, nu, vocab) = (self.n_ff, self.n_expert, self.n_used, self.vocab);
+            let (factor, orig, bf, bs) = self.yarn;
+            let meta: Vec<(&str, MetaValue)> = vec![
+                ("general.architecture", String(arch.into())),
+                ("mistral-large4.embedding_length", U32(e as u32)),
+                ("mistral-large4.block_count", U32(self.layers.len() as u32)),
+                ("mistral-large4.attention.head_count", U32(nh as u32)),
+                ("mistral-large4.attention.head_count_kv", U32(nh as u32)),
+                // the whole MLA key: latent plus rope
+                (
+                    "mistral-large4.attention.key_length",
+                    U32((kvl + rope) as u32),
+                ),
+                ("mistral-large4.attention.value_length", U32(kvl as u32)),
+                ("mistral-large4.feed_forward_length", U32(ff as u32)),
+                ("mistral-large4.expert_count", U32(ne as u32)),
+                ("mistral-large4.expert_used_count", U32(nu as u32)),
+                ("mistral-large4.expert_feed_forward_length", U32(ff as u32)),
+                (
+                    "mistral-large4.expert_weights_scale",
+                    F32(self.routed_scale),
+                ),
+                ("mistral-large4.expert_weights_norm", Bool(true)),
+                ("mistral-large4.context_length", U32(16)),
+                (
+                    "mistral-large4.attention.layer_norm_rms_epsilon",
+                    F32(self.eps),
+                ),
+                ("mistral-large4.attention.layer_norm_epsilon", F32(self.eps)),
+                ("mistral-large4.final_logit_softcapping", F32(self.softcap)),
+                ("mistral-large4.rope.freq_base", F32(self.theta)),
+                ("mistral-large4.rope.dimension_count", U32(rope as u32)),
+                ("mistral-large4.rope.scaling.type", String("yarn".into())),
+                ("mistral-large4.rope.scaling.factor", F32(factor)),
+                (
+                    "mistral-large4.rope.scaling.original_context_length",
+                    U32(orig as u32),
+                ),
+                ("mistral-large4.rope.scaling.yarn_beta_fast", F32(bf)),
+                ("mistral-large4.rope.scaling.yarn_beta_slow", F32(bs)),
+                (
+                    "mistral-large4.attention.key_length_mla",
+                    U32((nope + rope) as u32),
+                ),
+                ("mistral-large4.attention.value_length_mla", U32(vh as u32)),
+                ("mistral-large4.attention.kv_lora_rank", U32(kvl as u32)),
+                // every fourth layer is NoPE; here layer 1 is
+                (
+                    "mistral-large4.attention.rope_pattern",
+                    Array(vec![Bool(true), Bool(false)]),
+                ),
+                // layer 1 reads layer 0's latent
+                (
+                    "mistral-large4.attention.kv_source_map",
+                    Array(vec![U32(0), U32(0)]),
+                ),
+                (
+                    "tokenizer.ggml.tokens",
+                    Array((0..vocab).map(|i| String(format!("t{i}"))).collect()),
+                ),
+            ];
+            // owned first, so the tensor table can borrow the names
+            let mut t: Vec<(std::string::String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![e as u64, vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![e as u64],
+                    self.out_norm.clone(),
+                ),
+                (
+                    "rope_freqs.weight".into(),
+                    vec![(rope / 2) as u64],
+                    self.freqs.clone(),
+                ),
+            ];
+            for (l, layer) in self.layers.iter().enumerate() {
+                let mut push = |name: std::string::String, dims: Vec<u64>, data: &[f32]| {
+                    t.push((format!("blk.{l}.{name}"), dims, data.to_vec()))
+                };
+                push("attn_norm.weight".into(), vec![e as u64], &layer.attn_norm);
+                push(
+                    "attn_q_a.weight".into(),
+                    vec![e as u64, q as u64],
+                    &layer.q_a,
+                );
+                push(
+                    "attn_q_a_norm.weight".into(),
+                    vec![q as u64],
+                    &layer.q_a_norm,
+                );
+                push(
+                    "attn_q_b.weight".into(),
+                    vec![q as u64, (nh * (nope + rope)) as u64],
+                    &layer.q_b,
+                );
+                if !layer.shared {
+                    push(
+                        "attn_kv_a_mqa.weight".into(),
+                        vec![e as u64, (kvl + rope) as u64],
+                        &layer.kv_a,
+                    );
+                    push(
+                        "attn_kv_a_norm.weight".into(),
+                        vec![kvl as u64],
+                        &layer.kv_a_norm,
+                    );
+                }
+                push(
+                    "attn_k_b.weight".into(),
+                    vec![
+                        kvl as u64,
+                        (nh * if layer.shared { nope + rope } else { nope }) as u64,
+                    ],
+                    &layer.k_b,
+                );
+                push(
+                    "attn_v_b.weight".into(),
+                    vec![kvl as u64, (nh * vh) as u64],
+                    &layer.v_b,
+                );
+                push(
+                    "attn_output.weight".into(),
+                    vec![(nh * vh) as u64, e as u64],
+                    &layer.o,
+                );
+                push("attn_ssmax.weight".into(), vec![nh as u64], &layer.ssmax.0);
+                push("attn_ssmax.bias".into(), vec![nh as u64], &layer.ssmax.1);
+                push("ffn_norm.weight".into(), vec![e as u64], &layer.ffn_norm);
+                push(
+                    "ffn_gate_inp.weight".into(),
+                    vec![e as u64, ne as u64],
+                    &layer.router,
+                );
+                let gates: Vec<&[f32]> =
+                    layer.experts.iter().map(|(g, _, _)| g.as_slice()).collect();
+                let ups: Vec<&[f32]> = layer.experts.iter().map(|(_, u, _)| u.as_slice()).collect();
+                let downs: Vec<&[f32]> =
+                    layer.experts.iter().map(|(_, _, d)| d.as_slice()).collect();
+                // one 3-D tensor per expert kind: [cols, rows, n_expert]
+                let cat = |parts: &[&[f32]]| -> Vec<f32> { parts.concat() };
+                push(
+                    "ffn_gate_exps.weight".into(),
+                    vec![e as u64, ff as u64, ne as u64],
+                    &cat(&gates),
+                );
+                push(
+                    "ffn_up_exps.weight".into(),
+                    vec![e as u64, ff as u64, ne as u64],
+                    &cat(&ups),
+                );
+                push(
+                    "ffn_down_exps.weight".into(),
+                    vec![ff as u64, e as u64, ne as u64],
+                    &cat(&downs),
+                );
+                let (sg, su, sd) = &layer.shared_expert;
+                push(
+                    "ffn_gate_shexp.weight".into(),
+                    vec![e as u64, ff as u64],
+                    sg,
+                );
+                push("ffn_up_shexp.weight".into(), vec![e as u64, ff as u64], su);
+                push(
+                    "ffn_down_shexp.weight".into(),
+                    vec![ff as u64, e as u64],
+                    sd,
+                );
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = t
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn mistral_large4_gguf_matches_a_reference_forward() {
+        let fixture = MistralFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-mistral-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+
+        assert_eq!(model.cfg.arch, "mistral-large4");
+        assert_eq!(model.cfg.routed_scale, fixture.routed_scale);
+        let m0 = model.layers[0].mla.as_ref().expect("an MLA layer");
+        let m1 = model.layers[1].mla.as_ref().expect("a shared-KV MLA layer");
+        assert_eq!((m0.qk_nope, m0.qk_rope), (fixture.nope, fixture.rope));
+        assert!(m0.rope.is_some());
+        // the NoPE layer keeps the whole key unrotated
+        assert_eq!((m1.qk_nope, m1.qk_rope), (fixture.nope + fixture.rope, 0));
+        assert!(m1.rope.is_none());
+        // the reader owns no kv_a and reads the earlier layer's cache
+        assert_eq!(m1.kv_source, Some(0));
+        assert!(m1.kv_a.is_none() && m1.kv_a_norm.is_none());
+        assert_eq!(m1.ssmax.as_ref().unwrap(), &fixture.layers[1].ssmax);
+        // a NoPE reader caches no roped key
+        assert_eq!(model.kv[0].1.len(), model.cfg.n_ctx * fixture.rope);
+        assert!(model.kv[1].1.is_empty());
+        assert_eq!(model.kv[1].0.len(), model.cfg.n_ctx * fixture.kv_lora);
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    /// The simplest mistral-large4 model: one rotary MLA layer, a scaled MoE
+    /// FFN with a shared expert, YaRN rope and learned frequencies.
+    #[test]
+    fn mistral_large4_single_layer_matches_a_reference_forward() {
+        let mut fixture = MistralFixture::new();
+        fixture.layers.truncate(1);
+        fixture.layers[0].shared = false;
+        fixture.layers[0].rotary = true;
+        // no YaRN, no learned factors: plain rope is easier to isolate
+        fixture.freqs = vec![1.0; fixture.rope / 2];
+        fixture.yarn = (1.0, 16, 1.0, 1.0);
+        let dir = std::env::temp_dir().join(format!(
+            "jxml-mistral-nope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        fixture.write_gguf(&path);
+        let mut model = MoeModel::load(&path).unwrap();
+        assert_eq!(model.cfg.n_layer, 1);
+        let logits = model.forward_tokens(&[5, 1, 4]).unwrap();
+        let want = fixture.forward(&[5, 1, 4]);
         for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
             assert!(
                 (a - b).abs() <= 1e-4 * b.abs().max(1.0),

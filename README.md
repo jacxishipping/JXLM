@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint, GLM-DSA (MLA) (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint, GLM-DSA (MLA), Mistral-Large4 (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -23,7 +23,7 @@ Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
 8-core CPU.
 
 Upstream colibri's other families (Qwen3.5, Muse, LFM3, DeepSeek-V4, GLM5,
-Mistral-Large4, Kimi K3, Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
+Kimi K3, Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
 refusal naming the mechanism JXML has not ported yet (DeltaNet, the sparse
 indexer, looped layers, and so on) instead of misinterpreting their weights.
 
@@ -32,6 +32,12 @@ scores) with dense attention: the DSA indexer is not ported, so long contexts
 attend every position instead of the selected top-k, which is exact but
 slower. A trailing NextN/MTP block is dropped, as it is in colibri: it is
 trained for speculative decoding, not part of the trunk.
+
+Mistral-Large4 builds on that MLA path with YaRN scaling multiplied by learned
+rope frequencies, interleaved rope pairs, every fourth layer unrotated (NoPE,
+key width still `nope + rope`), layers that reuse an earlier layer's KV latent
+through `kv_source_map`, per-head SSMax score scaling, and a shared expert
+stored as `ffn_*_shexp`. Its tokenizer is Tekken, which is not ported yet.
 
 ## Building
 
