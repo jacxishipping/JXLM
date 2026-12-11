@@ -16,7 +16,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
 | Architectures | OLMoE |
-| Batched prefill | not yet |
+| Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
 Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
