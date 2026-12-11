@@ -15,12 +15,17 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3 / Qwen3-MoE (dense and MoE paths, tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
 Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
 8-core CPU.
+
+Upstream colibri's other families (Qwen3.5, Muse, LFM3, DeepSeek-V4, GLM5, Kimi
+K3, Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear refusal naming the
+mechanism JXML has not ported yet (DeltaNet, MLA, looped layers, and so on)
+instead of misinterpreting their weights.
 
 ## Building
 
