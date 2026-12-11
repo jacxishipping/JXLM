@@ -15,14 +15,14 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint, GLM-DSA (MLA), Mistral-Large4 (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3 (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
 Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
 8-core CPU.
 
-Upstream colibri's other families (Qwen3.5, Muse, LFM3, DeepSeek-V4, GLM5,
+Upstream colibri's other families (Qwen3.5, Muse, DeepSeek-V4, GLM5,
 Kimi K3, Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
 refusal naming the mechanism JXML has not ported yet (DeltaNet, the sparse
 indexer, looped layers, and so on) instead of misinterpreting their weights.
@@ -40,6 +40,17 @@ through `kv_source_map`, per-head SSMax score scaling, and a shared expert
 stored as `ffn_*_shexp`. Its tokenizer is Tekken: the o200k-derived
 pretokenizer (number runs in groups of three, Unicode general categories for
 the letter classes) with merge-free encoding of whole pieces.
+
+LFM3 mixes two layer kinds in one stack: attention layers and short
+convolution layers, decided per layer by which tensors the file carries. A
+convolution layer runs a causal depthwise conv of width `shortconv.l_cache`
+over `in_proj(x) * x` kept in a rolling ring, gated by a third projection, then
+`out_proj`: no KV cache, no rope. Attention layers use per-head q/k RMSNorm, a
+per-head sigmoid gate on the output, and two rope settings: sliding layers
+rotate half their head dim at the sliding-window theta over the last
+`sliding_window` tokens, while full layers rotate only as far as
+`rope_freqs.weight` is exactly 1 at the full theta, so the layers above that
+point attend with no position information.
 
 ## Building
 
