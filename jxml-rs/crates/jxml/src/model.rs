@@ -817,7 +817,17 @@ impl MoeModel {
             .get_meta(&mp("rope.freq_base_swa"))
             .and_then(|v| v.as_f32());
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
+        // A trailing NextN/MTP block is trained for speculative decoding, not
+        // part of the trunk, and colibri drops it when the file holds it.
+        let n_layer = if cfg.n_layer > 1
+            && g.tensor(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer - 1))
+                .is_some()
+        {
+            cfg.n_layer - 1
+        } else {
+            cfg.n_layer
+        };
+        for l in 0..n_layer {
             let p = |n: &str| format!("blk.{l}.{n}");
             let has_router = g.tensor(&p("ffn_gate_inp.weight")).is_some();
             let has_experts = g.tensor(&p("ffn_gate_exps.weight")).is_some();
@@ -2694,6 +2704,9 @@ mod tests {
         ffn_gate: Vec<f32>,
         ffn_up: Vec<f32>,
         ffn_down: Vec<f32>,
+        /// Write a second block holding only NextN/MTP weights, as a
+        /// speculative-decoding model's file does.
+        mtp: bool,
     }
 
     impl MlaFixture {
@@ -2728,6 +2741,7 @@ mod tests {
                 ffn_gate: r.vec(n_ff * n_embd, 0.4),
                 ffn_up: r.vec(n_ff * n_embd, 0.4),
                 ffn_down: r.vec(n_embd * n_ff, 0.4),
+                mtp: false,
             }
         }
 
@@ -2807,7 +2821,7 @@ mod tests {
             let meta: Vec<(&str, MetaValue)> = vec![
                 ("general.architecture", String("glm-dsa".into())),
                 ("glm-dsa.embedding_length", U32(e as u32)),
-                ("glm-dsa.block_count", U32(1)),
+                ("glm-dsa.block_count", U32(if self.mtp { 2 } else { 1 })),
                 ("glm-dsa.attention.head_count", U32(self.n_head as u32)),
                 ("glm-dsa.attention.head_count_kv", U32(self.n_head as u32)),
                 ("glm-dsa.attention.key_length", U32(hd as u32)),
@@ -2841,7 +2855,7 @@ mod tests {
                 self.n_head as u64,
             );
             let ff = self.n_ff as u64;
-            let tensors: Vec<(&str, Vec<u64>, &[f32])> = vec![
+            let mut tensors: Vec<(&str, Vec<u64>, &[f32])> = vec![
                 ("token_embd.weight", vec![e, self.vocab as u64], &self.embd),
                 ("output_norm.weight", vec![e], &self.out_norm),
                 ("blk.0.attn_norm.weight", vec![e], &self.attn_norm),
@@ -2866,6 +2880,9 @@ mod tests {
                 ("blk.0.ffn_up.weight", vec![e, ff], &self.ffn_up),
                 ("blk.0.ffn_down.weight", vec![ff, e], &self.ffn_down),
             ];
+            if self.mtp {
+                tensors.push(("blk.1.nextn.eh_proj.weight", vec![e, q], &self.q_a));
+            }
             write_gguf(path, &meta, &tensors);
         }
     }
@@ -2895,6 +2912,34 @@ mod tests {
 
         let want = fixture.forward(&[5, 1, 4]);
         assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn mla_nextn_block_is_not_a_layer() {
+        let mut fixture = MlaFixture::new();
+        fixture.mtp = true;
+        let path = std::env::temp_dir().join(format!("jxml-mla-mtp-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+
+        // the NextN block is trained for speculative decoding: it is dropped,
+        // not run as a trunk layer
+        assert_eq!(model.cfg.n_layer, 2);
+        assert_eq!(model.layers.len(), 1);
+        assert_eq!(model.kv.len(), 1);
+        let want = MlaFixture::new().forward(&[5, 1, 4]);
         for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
             assert!(
                 (a - b).abs() <= 1e-4 * b.abs().max(1.0),

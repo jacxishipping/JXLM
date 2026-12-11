@@ -30,7 +30,8 @@ indexer, looped layers, and so on) instead of misinterpreting their weights.
 GLM-DSA runs on its MLA attention (compressed KV latent, query LoRA, absorbed
 scores) with dense attention: the DSA indexer is not ported, so long contexts
 attend every position instead of the selected top-k, which is exact but
-slower. NextN/MTP blocks are not handled.
+slower. A trailing NextN/MTP block is dropped, as it is in colibri: it is
+trained for speculative decoding, not part of the trunk.
 
 ## Building
 
