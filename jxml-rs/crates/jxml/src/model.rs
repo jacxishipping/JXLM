@@ -126,6 +126,22 @@ impl Mat {
             *out = dot(&self.data[r * cols..(r + 1) * cols], x);
         });
     }
+
+    /// Y = X * W^T for a batch: X [batch, cols] → Y [batch, rows].
+    pub fn matmul(&self, xs: &[f32], ys: &mut [f32], batch: usize) {
+        let cols = self.cols;
+        let rows = self.rows;
+        if batch == 1 {
+            self.matvec(&xs[..cols], &mut ys[..rows]);
+            return;
+        }
+        for b in 0..batch {
+            let x = &xs[b * cols..(b + 1) * cols];
+            for r in 0..rows {
+                ys[b * rows + r] = dot(&self.data[r * cols..(r + 1) * cols], x);
+            }
+        }
+    }
 }
 
 /// Below this many rows a matvec is cheaper to run on one thread than to fork.
@@ -187,6 +203,49 @@ impl QMat {
         y.par_iter_mut()
             .enumerate()
             .for_each(|(r, out)| rowdot(r, out));
+    }
+
+    /// Y = X * W^T for a batch of activations:
+    /// X is [batch, cols], Y is [batch, rows].
+    ///
+    /// Rows are the parallel axis so each weight row is read once and reused
+    /// across the batch. The dot products come out row-major ([rows, batch]),
+    /// so the result is transposed on the way back.
+    pub fn matmul(&self, xs: &[f32], ys: &mut [f32], batch: usize) {
+        use rayon::prelude::*;
+        let cols = self.cols;
+        let rows = self.rows;
+        assert_eq!(xs.len(), batch * cols);
+        assert_eq!(ys.len(), batch * rows);
+        if batch == 1 {
+            self.matvec(&xs[..cols], &mut ys[..rows]);
+            return;
+        }
+        let row = self.row_bytes;
+        let xq: Vec<Q8Vec> = (0..batch)
+            .map(|b| Q8Vec::new(&xs[b * cols..(b + 1) * cols]))
+            .collect();
+        let mut tmp = vec![0f32; rows * batch];
+        tmp.par_chunks_mut(batch).enumerate().for_each(|(r, out)| {
+            let src = &self.data[r * row..];
+            for (b, o) in out.iter_mut().enumerate() {
+                *o = match self.ty {
+                    GgmlType::Q4_0 => dot_q4_0_q8(src, &xq[b], cols),
+                    GgmlType::Q8_0 => dot_q8_0_q8(src, &xq[b], cols),
+                    GgmlType::Q6K => dot_q6_k_q8(src, &xq[b], cols),
+                    GgmlType::Q2K => dot_q2_k_q8(src, &xq[b], cols),
+                    GgmlType::Q3K => dot_q3_k_q8(src, &xq[b], cols),
+                    GgmlType::Q4K => dot_q4_k_q8(src, &xq[b], cols),
+                    GgmlType::Q5K => dot_q5_k_q8(src, &xq[b], cols),
+                    _ => dot_quant(self.ty, src, &xs[b * cols..(b + 1) * cols], cols),
+                };
+            }
+        });
+        for (r, row) in tmp.chunks_exact(batch).enumerate() {
+            for (b, &v) in row.iter().enumerate() {
+                ys[b * rows + r] = v;
+            }
+        }
     }
 }
 
@@ -317,6 +376,22 @@ impl Ffn {
             g[i] = silu(g[i]) * u[i];
         }
         self.down.with(|m| m.matvec(&g, out))
+    }
+
+    /// Batched forward: X is [batch, n_embd], OUT is [batch, n_embd].
+    pub fn forward_batch(&self, xs: &[f32], out: &mut [f32], batch: usize) -> io::Result<()> {
+        let n_ff = self.gate.rows();
+        let n_embd = self.down.rows();
+        let mut g = vec![0f32; batch * n_ff];
+        let mut u = vec![0f32; batch * n_ff];
+        self.gate.with(|m| m.matmul(xs, &mut g, batch))?;
+        self.up.with(|m| m.matmul(xs, &mut u, batch))?;
+        for i in 0..batch * n_ff {
+            g[i] = silu(g[i]) * u[i];
+        }
+        self.down.with(|m| m.matmul(&g, out, batch))?;
+        debug_assert_eq!(out.len(), batch * n_embd);
+        Ok(())
     }
 }
 
@@ -634,50 +709,96 @@ impl MoeModel {
     /// Run one token through the model at the current position and return
     /// the vocabulary logits. Advances the position.
     pub fn forward(&mut self, token: u32) -> io::Result<Vec<f32>> {
+        let logits = self.forward_tokens(&[token])?;
+        Ok(logits)
+    }
+
+    /// Run a batch of tokens (a prompt) through the model and return the
+    /// logits of the last one. Advances the position by the batch length.
+    ///
+    /// Attention is still per position (each one only sees the positions
+    /// before it), but every weight matrix is applied once to the whole
+    /// batch, so the weights are read a single time instead of per token.
+    pub fn forward_tokens(&mut self, tokens: &[u32]) -> io::Result<Vec<f32>> {
+        let batch = tokens.len();
+        assert!(batch > 0, "empty token batch");
         let cfg = &self.cfg;
         let n_embd = cfg.n_embd;
         let n_head = cfg.n_head;
         let n_head_kv = cfg.n_head_kv;
         let hd = cfg.head_dim();
         let kv_dim = n_head_kv * hd;
-        let pos = self.pos;
-        assert!(pos < cfg.n_ctx, "context overflow: {pos} >= {}", cfg.n_ctx);
+        let pos0 = self.pos;
+        assert!(
+            pos0 + batch <= cfg.n_ctx,
+            "context overflow: {} >= {}",
+            pos0 + batch,
+            cfg.n_ctx
+        );
         let group = n_head / n_head_kv;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        let t = token as usize;
-        let mut x: Vec<f32> = self.token_embd.data[t * n_embd..(t + 1) * n_embd].to_vec();
+        let mut x = vec![0f32; batch * n_embd];
+        for (b, &t) in tokens.iter().enumerate() {
+            let t = t as usize;
+            x[b * n_embd..(b + 1) * n_embd]
+                .copy_from_slice(&self.token_embd.data[t * n_embd..(t + 1) * n_embd]);
+        }
+
+        let mut h = vec![0f32; batch * n_embd];
+        let mut q = vec![0f32; batch * n_embd];
+        let mut k = vec![0f32; batch * kv_dim];
+        let mut v = vec![0f32; batch * kv_dim];
 
         for (li, layer) in self.layers.iter().enumerate() {
             // --- attention ---
-            let h = rmsnorm(&x, &layer.attn_norm, cfg.rms_eps);
-            let mut q = vec![0f32; n_embd];
-            let mut k = vec![0f32; kv_dim];
-            let mut v = vec![0f32; kv_dim];
-            layer.wq.matvec(&h, &mut q);
-            layer.wk.matvec(&h, &mut k);
-            layer.wv.matvec(&h, &mut v);
-            // qk-norm over the whole vector, then rope per head
-            if let Some(w) = &layer.q_norm {
-                q = rmsnorm(&q, w, cfg.rms_eps);
+            for b in 0..batch {
+                let hb = rmsnorm(
+                    &x[b * n_embd..(b + 1) * n_embd],
+                    &layer.attn_norm,
+                    cfg.rms_eps,
+                );
+                h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
             }
-            if let Some(w) = &layer.k_norm {
-                k = rmsnorm(&k, w, cfg.rms_eps);
+            layer.wq.matmul(&h, &mut q, batch);
+            layer.wk.matmul(&h, &mut k, batch);
+            layer.wv.matmul(&h, &mut v, batch);
+            // qk-norm over each row, then rope per head at its own position
+            for b in 0..batch {
+                let pos = pos0 + b;
+                let qb = &mut q[b * n_embd..(b + 1) * n_embd];
+                if let Some(w) = &layer.q_norm {
+                    let n = rmsnorm(qb, w, cfg.rms_eps);
+                    qb.copy_from_slice(&n);
+                }
+                self.rope.apply(qb, n_head, pos);
+                let kb = &mut k[b * kv_dim..(b + 1) * kv_dim];
+                if let Some(w) = &layer.k_norm {
+                    let n = rmsnorm(kb, w, cfg.rms_eps);
+                    kb.copy_from_slice(&n);
+                }
+                self.rope.apply(kb, n_head_kv, pos);
             }
-            self.rope.apply(&mut q, n_head, pos);
-            self.rope.apply(&mut k, n_head_kv, pos);
 
             let (kcache, vcache) = &mut self.kv[li];
-            kcache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
-            vcache[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
+            for b in 0..batch {
+                let p = pos0 + b;
+                kcache[p * kv_dim..(p + 1) * kv_dim]
+                    .copy_from_slice(&k[b * kv_dim..(b + 1) * kv_dim]);
+                vcache[p * kv_dim..(p + 1) * kv_dim]
+                    .copy_from_slice(&v[b * kv_dim..(b + 1) * kv_dim]);
+            }
 
-            let mut attn = vec![0f32; n_embd];
+            let mut attn = vec![0f32; batch * n_embd];
             {
                 use rayon::prelude::*;
-                attn.par_chunks_mut(hd).enumerate().for_each(|(hh, out)| {
+                attn.par_chunks_mut(hd).enumerate().for_each(|(i, out)| {
+                    let b = i / n_head;
+                    let hh = i % n_head;
                     let kvh = hh / group;
-                    let qh = &q[hh * hd..(hh + 1) * hd];
-                    let mut scores = vec![0f32; pos + 1];
+                    let qh = &q[i * hd..(i + 1) * hd];
+                    let n_pos = pos0 + b + 1;
+                    let mut scores = vec![0f32; n_pos];
                     for (tt, s) in scores.iter_mut().enumerate() {
                         let kt = &kcache[tt * kv_dim + kvh * hd..tt * kv_dim + (kvh + 1) * hd];
                         *s = dot(qh, kt) * scale;
@@ -686,65 +807,260 @@ impl MoeModel {
                     out.fill(0.0);
                     for (tt, &w) in scores.iter().enumerate() {
                         let vt = &vcache[tt * kv_dim + kvh * hd..tt * kv_dim + (kvh + 1) * hd];
-                        for i in 0..hd {
-                            out[i] += w * vt[i];
+                        for j in 0..hd {
+                            out[j] += w * vt[j];
                         }
                     }
                 });
             }
-            let mut attn_out = vec![0f32; n_embd];
-            layer.wo.matvec(&attn, &mut attn_out);
-            for i in 0..n_embd {
+            let mut attn_out = vec![0f32; batch * n_embd];
+            layer.wo.matmul(&attn, &mut attn_out, batch);
+            for i in 0..batch * n_embd {
                 x[i] += attn_out[i];
             }
 
             // --- MoE ---
-            let h = rmsnorm(&x, &layer.ffn_norm, cfg.rms_eps);
-            let mut logits = vec![0f32; cfg.n_expert];
-            layer.router.matvec(&h, &mut logits);
-            softmax(&mut logits);
-            let mut order: Vec<usize> = (0..cfg.n_expert).collect();
-            order.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-            let top = &order[..cfg.n_expert_used];
-            let wsum: f32 = if cfg.norm_topk {
-                top.iter().map(|&e| logits[e]).sum()
-            } else {
-                1.0
-            };
-
-            let mut moe_out = vec![0f32; n_embd];
-            let e_outs: Vec<Vec<f32>> = {
-                use rayon::prelude::*;
-                top.par_iter()
-                    .map(|&e| {
-                        let mut o = vec![0f32; n_embd];
-                        layer.experts[e].forward(&h, &mut o).map(|()| o)
-                    })
-                    .collect::<io::Result<Vec<_>>>()?
-            };
-            for (k, &e) in top.iter().enumerate() {
-                let w = logits[e] / wsum;
-                let e_out = &e_outs[k];
-                for i in 0..n_embd {
-                    moe_out[i] += w * e_out[i];
+            for b in 0..batch {
+                let hb = rmsnorm(
+                    &x[b * n_embd..(b + 1) * n_embd],
+                    &layer.ffn_norm,
+                    cfg.rms_eps,
+                );
+                h[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
+            }
+            let mut moe_out = vec![0f32; batch * n_embd];
+            {
+                // Route every position, then run each expert once over all the
+                // positions that picked it: one pass over its weights instead
+                // of one per token.
+                let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); cfg.n_expert];
+                for b in 0..batch {
+                    let hb = &h[b * n_embd..(b + 1) * n_embd];
+                    let mut logits = vec![0f32; cfg.n_expert];
+                    layer.router.matvec(hb, &mut logits);
+                    softmax(&mut logits);
+                    let mut order: Vec<usize> = (0..cfg.n_expert).collect();
+                    order.sort_unstable_by(|&a, &c| logits[c].total_cmp(&logits[a]));
+                    let top = &order[..cfg.n_expert_used];
+                    let wsum: f32 = if cfg.norm_topk {
+                        top.iter().map(|&e| logits[e]).sum()
+                    } else {
+                        1.0
+                    };
+                    for &e in top {
+                        groups[e].push((b, logits[e] / wsum));
+                    }
+                }
+                let parts: Vec<Vec<f32>> = {
+                    use rayon::prelude::*;
+                    groups
+                        .par_iter()
+                        .enumerate()
+                        .map(|(e, g)| {
+                            let m = g.len();
+                            if m == 0 {
+                                return Ok(Vec::new());
+                            }
+                            let mut xs = vec![0f32; m * n_embd];
+                            for (i, &(b, _)) in g.iter().enumerate() {
+                                xs[i * n_embd..(i + 1) * n_embd]
+                                    .copy_from_slice(&h[b * n_embd..(b + 1) * n_embd]);
+                            }
+                            let mut ys = vec![0f32; m * n_embd];
+                            layer.experts[e].forward_batch(&xs, &mut ys, m)?;
+                            Ok(ys)
+                        })
+                        .collect::<io::Result<Vec<_>>>()?
+                };
+                for (e, g) in groups.iter().enumerate() {
+                    let ys = &parts[e];
+                    for (i, &(b, w)) in g.iter().enumerate() {
+                        let out = &mut moe_out[b * n_embd..(b + 1) * n_embd];
+                        for j in 0..n_embd {
+                            out[j] += w * ys[i * n_embd + j];
+                        }
+                    }
+                }
+                if let Some(shared) = &layer.shared {
+                    let mut e_out = vec![0f32; batch * n_embd];
+                    shared.forward_batch(&h, &mut e_out, batch)?;
+                    for i in 0..batch * n_embd {
+                        moe_out[i] += e_out[i];
+                    }
                 }
             }
-            if let Some(shared) = &layer.shared {
-                let mut e_out = vec![0f32; n_embd];
-                shared.forward(&h, &mut e_out)?;
-                for i in 0..n_embd {
-                    moe_out[i] += e_out[i];
-                }
-            }
-            for i in 0..n_embd {
+            for i in 0..batch * n_embd {
                 x[i] += moe_out[i];
             }
         }
 
-        let h = rmsnorm(&x, &self.output_norm, cfg.rms_eps);
+        let last = &x[(batch - 1) * n_embd..];
+        let h = rmsnorm(last, &self.output_norm, cfg.rms_eps);
         let mut logits = vec![0f32; self.output.rows];
         self.output.matvec(&h, &mut logits);
-        self.pos += 1;
+        self.pos += batch;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_matmul_matches_matvec() {
+        let mut pseudo = 0x9e37_79b9u32;
+        let mut rand_byte = move || {
+            pseudo ^= pseudo << 13;
+            pseudo ^= pseudo >> 17;
+            pseudo ^= pseudo << 5;
+            (pseudo >> 3) as u8
+        };
+        let rows = 8;
+        let cols = 256;
+        for ty in [GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::Q4K, GgmlType::Q6K] {
+            let bytes = ty.row_bytes(cols) * rows;
+            let mut data: Vec<u8> = (0..bytes).map(|_| rand_byte()).collect();
+            // Keep the f16 block scales finite (0.125) so both paths stay in range.
+            let (bsz, doffs) = match ty {
+                GgmlType::Q4_0 => (18, vec![0]),
+                GgmlType::Q8_0 => (34, vec![0]),
+                GgmlType::Q6K => (210, vec![208]),
+                GgmlType::Q4K => (144, vec![0, 2]),
+                _ => unreachable!(),
+            };
+            for blk in data.chunks_exact_mut(bsz) {
+                for &d in &doffs {
+                    blk[d..d + 2].copy_from_slice(&0x3000u16.to_le_bytes());
+                }
+            }
+            let m = QMat::new(rows, cols, ty, data);
+            let batch = 3;
+            let xs: Vec<f32> = (0..batch * cols)
+                .map(|i| ((i as f32) * 0.11).cos())
+                .collect();
+            let mut batched = vec![0f32; batch * rows];
+            m.matmul(&xs, &mut batched, batch);
+            for b in 0..batch {
+                let mut single = vec![0f32; rows];
+                m.matvec(&xs[b * cols..(b + 1) * cols], &mut single);
+                for r in 0..rows {
+                    let (got, want) = (batched[b * rows + r], single[r]);
+                    assert!(
+                        (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                        "{ty:?}: batch[{b}][{r}] = {got} != {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn batched_forward_matches_sequential() {
+        // A tiny random OLMoE-shaped model: running a prompt as one batch must
+        // give the same logits and KV cache as feeding it token by token.
+        let (n_embd, n_head, n_layer, n_expert, n_used, n_ff, vocab, ctx) =
+            (64, 4, 2, 4, 2, 32, 48, 32);
+        let cfg = MoeConfig {
+            n_embd,
+            n_layer,
+            n_head,
+            n_head_kv: n_head,
+            n_expert,
+            n_expert_used: n_used,
+            n_ff_exp: n_ff,
+            n_ff_shared: n_ff,
+            vocab_size: vocab,
+            n_ctx: ctx,
+            rms_eps: 1e-5,
+            rope_theta: 10_000.0,
+            norm_topk: false,
+        };
+        // Built twice from the same seed, so both runs see identical weights
+        // (QMat is not Clone) while every layer and expert still differs from
+        // its neighbours: a mistake in the batch ordering shows up.
+        fn rnd(state: &mut u32) -> f32 {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            (*state >> 8) as f32 / 16_777_216.0 - 0.5
+        }
+        fn vec_of(state: &mut u32, n: usize, scale: f32) -> Vec<f32> {
+            (0..n).map(|_| rnd(state) * scale).collect()
+        }
+        fn f32_mat(state: &mut u32, rows: usize, cols: usize, scale: f32) -> QMat {
+            let bytes = vec_of(state, rows * cols, scale)
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect();
+            QMat::new(rows, cols, GgmlType::F32, bytes)
+        }
+        let build = || {
+            let mut state = 0x2545_f491u32;
+            let s = &mut state;
+            MoeModel {
+                cfg: cfg.clone(),
+                token_embd: Mat {
+                    rows: vocab,
+                    cols: n_embd,
+                    data: vec_of(s, vocab * n_embd, 0.3),
+                },
+                layers: (0..n_layer)
+                    .map(|_| Layer {
+                        attn_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
+                        wq: f32_mat(s, n_embd, n_embd, 0.2),
+                        wk: f32_mat(s, n_embd, n_embd, 0.2),
+                        wv: f32_mat(s, n_embd, n_embd, 0.2),
+                        wo: f32_mat(s, n_embd, n_embd, 0.2),
+                        q_norm: None,
+                        k_norm: None,
+                        ffn_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
+                        router: f32_mat(s, n_expert, n_embd, 0.5),
+                        experts: (0..n_expert)
+                            .map(|_| Ffn {
+                                gate: Weights::Resident(f32_mat(s, n_ff, n_embd, 0.2)),
+                                up: Weights::Resident(f32_mat(s, n_ff, n_embd, 0.2)),
+                                down: Weights::Resident(f32_mat(s, n_embd, n_ff, 0.2)),
+                            })
+                            .collect(),
+                        shared: None,
+                    })
+                    .collect(),
+                output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
+                output: f32_mat(s, vocab, n_embd, 0.3),
+                rope: Rope::new(n_embd / n_head, cfg.rope_theta),
+                kv: (0..n_layer)
+                    .map(|_| (vec![0.0; ctx * n_embd], vec![0.0; ctx * n_embd]))
+                    .collect(),
+                pos: 0,
+                store: None,
+            }
+        };
+        let tokens = [3u32, 17, 5, 42, 8];
+        let mut sequential = build();
+        let mut want = Vec::new();
+        for &t in &tokens {
+            want = sequential.forward(t).unwrap();
+        }
+        let mut batched = build();
+        let got = batched.forward_tokens(&tokens).unwrap();
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} != {b}");
+        }
+        assert_eq!(sequential.pos, batched.pos);
+        for (l, ((ks, vs), (kb, vb))) in sequential.kv.iter().zip(&batched.kv).enumerate() {
+            for (a, b) in ks.iter().zip(kb) {
+                assert!(
+                    (a - b).abs() <= 1e-4,
+                    "layer {l} k cache differs: {a} != {b}"
+                );
+            }
+            for (a, b) in vs.iter().zip(vb) {
+                assert!(
+                    (a - b).abs() <= 1e-4,
+                    "layer {l} v cache differs: {a} != {b}"
+                );
+            }
+        }
     }
 }

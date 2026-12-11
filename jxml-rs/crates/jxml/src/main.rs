@@ -210,8 +210,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut logits = Vec::new();
-    for &id in &ids {
-        logits = model.forward(id)?;
+    if !ids.is_empty() {
+        logits = model.forward_tokens(&ids)?;
     }
 
     let mut rng = Rng::new(args.seed);
