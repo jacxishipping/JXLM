@@ -6,5 +6,7 @@ pub mod expert_store;
 pub mod gguf;
 pub mod model;
 pub mod quant;
+#[cfg(test)]
+mod quant_ref_data;
 pub mod sample;
 pub mod tokenizer;

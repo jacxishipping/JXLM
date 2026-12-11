@@ -69,6 +69,10 @@ pub fn dequantize(ty: GgmlType, src: &[u8], dst: &mut [f32]) {
         Q4K => deq_q4_k(src, dst),
         Q6K => deq_q6_k(src, dst),
         Q8_0 => deq_q8_0(src, dst),
+        Q2K => deq_q2_k(src, dst),
+        Q3K => deq_q3_k(src, dst),
+        Q5K => deq_q5_k(src, dst),
+        Q8K => deq_q8_k(src, dst),
         _ => panic!("dequantize: unsupported type {ty:?}"),
     }
 }
@@ -351,6 +355,21 @@ fn deq_q8_0(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Unpack the 6-bit scale and minimum of Q4_K/Q5_K sub-block `g` (0..8).
+///
+/// The 12 scale bytes hold eight 6-bit scales then eight 6-bit minima, with
+/// the top 4 bits of each packed into the last four bytes.
+fn q4_k_scale_min(scales: &[u8], g: usize) -> (u8, u8) {
+    if g < 4 {
+        (scales[g] & 0x3f, scales[g + 4] & 0x3f)
+    } else {
+        (
+            (scales[g + 4] & 0xf) | ((scales[g - 4] >> 2) & 0x30),
+            (scales[g + 4] >> 4) | ((scales[g] >> 2) & 0x30),
+        )
+    }
+}
+
 fn deq_q4_k(src: &[u8], dst: &mut [f32]) {
     const BS: usize = 256;
     for (bi, out) in dst.chunks_mut(BS).enumerate() {
@@ -361,23 +380,8 @@ fn deq_q4_k(src: &[u8], dst: &mut [f32]) {
         let qs = &b[16..144];
         for p in 0..4 {
             let q = &qs[p * 32..p * 32 + 32];
-            let (s0, m0) = if p * 2 < 4 {
-                (scales[p * 2] & 0x3f, scales[p * 2 + 4] & 0x3f)
-            } else {
-                (
-                    (scales[p * 2 + 4] & 0xf) | ((scales[p * 2 - 4] >> 2) & 0x30),
-                    (scales[p * 2 + 4] >> 4) | ((scales[p * 2] >> 6) & 0x3),
-                )
-            };
-            let j = p * 2 + 1;
-            let (s1, m1) = if j < 4 {
-                (scales[j] & 0x3f, scales[j + 4] & 0x3f)
-            } else {
-                (
-                    (scales[j + 4] & 0xf) | ((scales[j - 4] >> 2) & 0x30),
-                    (scales[j + 4] >> 4) | ((scales[j] >> 6) & 0x3),
-                )
-            };
+            let (s0, m0) = q4_k_scale_min(scales, p * 2);
+            let (s1, m1) = q4_k_scale_min(scales, p * 2 + 1);
             let d0 = d * s0 as f32;
             let d1 = d * s1 as f32;
             let n0 = dmin * m0 as f32;
@@ -419,6 +423,93 @@ fn deq_q6_k(src: &[u8], dst: &mut [f32]) {
                 out[o + l + 64] = s3 * q3 as f32;
                 out[o + l + 96] = s4 * q4 as f32;
             }
+        }
+    }
+}
+
+fn deq_q2_k(src: &[u8], dst: &mut [f32]) {
+    const BS: usize = 256;
+    for (bi, out) in dst.chunks_mut(BS).enumerate() {
+        let b = &src[bi * 84..];
+        let scales = &b[0..16];
+        let qs = &b[16..80];
+        let d = f16(u16le(b, 80));
+        let dmin = f16(u16le(b, 82));
+        for i in 0..BS {
+            // 32-value sub-blocks of 2 bits, packed low bits first
+            let c = i >> 7;
+            let sh = (i >> 5) & 3;
+            let j = i & 31;
+            let q = (qs[c * 32 + j] >> (2 * sh)) & 3;
+            // each sub-block has its own 4-bit scale and 4-bit min
+            let g = i >> 4;
+            let s = (scales[g] & 0x0f) as f32;
+            let m = (scales[g] >> 4) as f32;
+            out[i] = d * s * q as f32 - dmin * m;
+        }
+    }
+}
+
+fn deq_q3_k(src: &[u8], dst: &mut [f32]) {
+    const BS: usize = 256;
+    for (bi, out) in dst.chunks_mut(BS).enumerate() {
+        let b = &src[bi * 110..];
+        let hm = &b[0..32];
+        let qs = &b[32..96];
+        let sc = &b[96..108];
+        let d = f16(u16le(b, 108));
+        for i in 0..BS {
+            let c = i >> 7;
+            let sh = (i >> 5) & 3;
+            let j = i & 31;
+            let ql = (qs[c * 32 + j] >> (2 * sh)) & 3;
+            let hb = (hm[i & 31] >> (i >> 5)) & 1;
+            // 6-bit scale, offset by 32; the high bit is inverted in the mask
+            let g = i >> 4;
+            let lo = if g < 8 {
+                sc[g] & 0x0f
+            } else {
+                sc[g - 8] >> 4
+            };
+            let hi = (sc[8 + (g & 3)] >> (2 * (g >> 2))) & 3;
+            let s = ((lo | (hi << 4)) as i32 - 32) as f32;
+            out[i] = d * s * (ql as i32 - (((hb ^ 1) as i32) << 2)) as f32;
+        }
+    }
+}
+
+fn deq_q5_k(src: &[u8], dst: &mut [f32]) {
+    const BS: usize = 256;
+    for (bi, out) in dst.chunks_mut(BS).enumerate() {
+        let b = &src[bi * 176..];
+        let d = f16(u16le(b, 0));
+        let dmin = f16(u16le(b, 2));
+        let scales = &b[4..16];
+        let qh = &b[16..48];
+        let qs = &b[48..176];
+        for g in 0..8 {
+            let (s, m) = q4_k_scale_min(scales, g);
+            let dg = d * s as f32;
+            let mg = dmin * m as f32;
+            let q = &qs[(g >> 1) * 32..(g >> 1) * 32 + 32];
+            let sh = (g & 1) * 4;
+            for j in 0..32 {
+                // the 5th bit of each quant lives in qh, one bit per sub-block
+                let hi = ((qh[j] >> g) & 1) << 4;
+                let v = ((q[j] >> sh) & 0x0f) | hi;
+                out[g * 32 + j] = dg * v as f32 - mg;
+            }
+        }
+    }
+}
+
+fn deq_q8_k(src: &[u8], dst: &mut [f32]) {
+    const BS: usize = 256;
+    for (bi, out) in dst.chunks_mut(BS).enumerate() {
+        let b = &src[bi * 292..];
+        let d = f32le(b, 0);
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = d * (b[4 + i] as i8) as f32;
         }
     }
 }
@@ -524,6 +615,150 @@ mod tests {
     }
 
     #[test]
+    fn q2_k_layout() {
+        // 256 quants of 2 bits with a 4-bit scale and 4-bit min per 16 values.
+        let mut src = vec![0u8; 84];
+        src[80..82].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+        src[82..84].copy_from_slice(&0x3800u16.to_le_bytes()); // dmin = 0.5
+        // sub-block g: scale g % 16, min 1
+        for g in 0..16 {
+            src[g] = ((g as u8) & 0x0f) | (1 << 4);
+        }
+        // every 2-bit quant: the low bits of the byte index
+        for i in 0..64 {
+            src[16 + i] = [0b11_10_01_00u8, 0b01_00_11_10][i & 1];
+        }
+        let mut dst = [0f32; 256];
+        dequantize(GgmlType::Q2K, &src, &mut dst);
+        for i in 0..256 {
+            let c = i >> 7;
+            let sh = (i >> 5) & 3;
+            let q = ((src[16 + c * 32 + (i & 31)] >> (2 * sh)) & 3) as f32;
+            let g = i >> 4;
+            let expect = 1.0 * (g as f32) * q - 0.5;
+            assert_eq!(dst[i], expect, "index {i}");
+        }
+    }
+
+    #[test]
+    fn q3_k_layout() {
+        // 6-bit scales stored offset by 32, with an inverted high-bit mask.
+        let mut src = vec![0u8; 110];
+        src[108..110].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+        // scales: low nibbles in bytes 0..8, high nibbles 8..12, high 2 bits 96..104
+        for g in 0..16 {
+            let s = (g as i32 + 1) as u8; // 1..16
+            let v = s + 32;
+            let lo = v & 0x0f;
+            let hi = (v >> 4) & 3;
+            if g < 8 {
+                src[96 + g] = (src[96 + g] & 0xf0) | lo;
+            } else {
+                src[96 + (g - 8)] = (src[96 + (g - 8)] & 0x0f) | (lo << 4);
+            }
+            src[104 + (g & 3)] |= hi << (2 * (g >> 2));
+        }
+        src[0..32].fill(0xff); // every high bit set -> no -4 offset
+        for i in 32..96 {
+            src[i] = 0x55; // quants 1,1,1,1
+        }
+        let mut dst = [0f32; 256];
+        dequantize(GgmlType::Q3K, &src, &mut dst);
+        for i in 0..256 {
+            let g = i >> 4;
+            let expect = (g as f32 + 1.0) * 1.0;
+            assert_eq!(dst[i], expect, "index {i}");
+        }
+        // Clearing a mask bit subtracts 4 from the quant of the 16 values that
+        // share that hmask byte and bit.
+        src[0] = 0xfe;
+        dequantize(GgmlType::Q3K, &src, &mut dst);
+        assert_eq!(dst[0], 1.0 * (1.0 - 4.0));
+        assert_eq!(dst[16], 2.0); // hm[16] is untouched
+        assert_eq!(dst[32], 3.0); // bit 1 of hm[0] is still set
+    }
+
+    #[test]
+    fn q5_k_layout() {
+        // Like Q4_K but with a 5th bit per quant in the 32 bytes after scales.
+        let mut src = vec![0u8; 176];
+        src[0..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // d = 1
+        src[2..4].copy_from_slice(&0x3c00u16.to_le_bytes()); // dmin = 1
+        for i in 4..12 {
+            src[i] = 0; // every scale = 0
+        }
+        src[4] = 1; // sub-block 0 scale = 1
+        src[8] = 2; // sub-block 0 min = 2
+        // sub-block 0 quants: low nibble 3 from qs, high bit 1 from qh bit 0
+        src[48] = 0x03;
+        src[16] = 0x01;
+        let mut dst = [0f32; 256];
+        dequantize(GgmlType::Q5K, &src, &mut dst);
+        assert_eq!(dst[0], 1.0 * ((3 | 16) as f32) - 2.0);
+        assert_eq!(dst[1], 0.0 - 2.0);
+    }
+
+    #[test]
+    fn q8_k_layout() {
+        let mut src = vec![0u8; 292];
+        src[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        for i in 0..256 {
+            src[4 + i] = (i as i8) as u8;
+        }
+        let mut dst = [0f32; 256];
+        dequantize(GgmlType::Q8K, &src, &mut dst);
+        for i in 0..256 {
+            assert_eq!(dst[i], 0.5 * (i as i8) as f32);
+        }
+    }
+
+    #[test]
+    fn matches_upstream_c_dequantizers() {
+        // Golden output from colibri-src/c/ggml_quants.h's gq_blk_* on one
+        // pseudo-random block per type, so a layout drift fails here.
+        use crate::quant_ref_data::*;
+
+        fn bits(s: &str) -> Vec<f32> {
+            s.as_bytes()
+                .chunks(8)
+                .map(|c| {
+                    let h = std::str::from_utf8(c).unwrap();
+                    f32::from_bits(u32::from_str_radix(h, 16).unwrap())
+                })
+                .collect()
+        }
+        fn block(s: &str) -> Vec<u8> {
+            s.as_bytes()
+                .chunks(2)
+                .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+                .collect()
+        }
+
+        let cases = [
+            (GgmlType::Q2K, Q2K_BLOCK, Q2K_FLOATS),
+            (GgmlType::Q3K, Q3K_BLOCK, Q3K_FLOATS),
+            (GgmlType::Q4K, Q4K_BLOCK, Q4K_FLOATS),
+            (GgmlType::Q5K, Q5K_BLOCK, Q5K_FLOATS),
+            (GgmlType::Q6K, Q6K_BLOCK, Q6K_FLOATS),
+        ];
+        for (t, src, want) in cases {
+            let src = block(src);
+            let want = bits(want);
+            let mut got = [0f32; 256];
+            dequantize(t, &src, &mut got);
+            for i in 0..256 {
+                let tol = 1e-6 * want[i].abs().max(1.0);
+                assert!(
+                    (got[i] - want[i]).abs() <= tol,
+                    "{t:?} index {i}: got {}, want {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn q4_k_layout() {
         // d = 1, dmin = 0, every scale = 1, all quants 1 -> every weight is 1.
         let mut src = vec![0u8; 144];
@@ -548,5 +783,25 @@ mod tests {
         assert_eq!(dst[96], 0.0);
         assert_eq!(dst[128], 1.0);
         assert_eq!(dst[224], 1.0);
+
+        // d = 1, dmin = 0: the output is the sub-block scale, including the 2
+        // high bits packed into the low scale bytes (s[g-4] for g >= 4).
+        src[2..4].copy_from_slice(&[0, 0]);
+        for i in 4..16 {
+            src[i] = 0;
+        }
+        src[12] = 0x05; // g=4 low nibble
+        src[4] = 0x40; // g=4 high bits: (0x40 >> 2) & 0x30 = 16
+        dequantize(GgmlType::Q4K, &src, &mut dst);
+        assert_eq!(dst[128], 21.0);
+
+        // d = 0, dmin = 1: the output is the negated sub-block minimum.
+        src[0..2].copy_from_slice(&[0, 0]);
+        src[2..4].copy_from_slice(&0x3c00u16.to_le_bytes());
+        src[4] = 0;
+        src[12] = 0;
+        src[8] = 0x40; // g=4 high bits: (0x40 >> 2) & 0x30 = 16
+        dequantize(GgmlType::Q4K, &src, &mut dst);
+        assert_eq!(dst[128], -16.0);
     }
 }
