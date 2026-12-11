@@ -3,7 +3,7 @@
 use jxml::gguf::{GgufFile, MetaValue};
 use jxml::model::{LoadOptions, MoeModel, RopeLayout};
 use jxml::sample::{sample, Rng, SampleParams};
-use jxml::tokenizer::{BpeConfig, Tokenizer};
+use jxml::tokenizer::{BpeConfig, PretokenType, Tokenizer};
 use std::io::{self, Write};
 use std::time::Instant;
 
@@ -147,7 +147,18 @@ fn load_tokenizer(g: &GgufFile) -> io::Result<Tokenizer> {
             }
         }
     }
-    let mut tok = Tokenizer::new(&tokens, &merges, &specials, BpeConfig::default());
+    let mut config = BpeConfig::default();
+    // `tokenizer.ggml.pre` names the pretokenizer family. Tekken is Mistral's
+    // o200k-derived one; its tokenizer.json sets `ignore_merges`.
+    let pre = g
+        .get_meta("tokenizer.ggml.pre")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if pre.starts_with("tekken") {
+        config.pretokenizer = PretokenType::Tekken;
+        config.ignore_merges = true;
+    }
+    let mut tok = Tokenizer::new(&tokens, &merges, &specials, config);
     let id = |k: &str| g.get_meta(k).and_then(|v| v.as_u64()).map(|v| v as u32);
     tok.bos = id("tokenizer.ggml.bos_token_id");
     tok.eos = id("tokenizer.ggml.eos_token_id");

@@ -37,7 +37,9 @@ Mistral-Large4 builds on that MLA path with YaRN scaling multiplied by learned
 rope frequencies, interleaved rope pairs, every fourth layer unrotated (NoPE,
 key width still `nope + rope`), layers that reuse an earlier layer's KV latent
 through `kv_source_map`, per-head SSMax score scaling, and a shared expert
-stored as `ffn_*_shexp`. Its tokenizer is Tekken, which is not ported yet.
+stored as `ffn_*_shexp`. Its tokenizer is Tekken: the o200k-derived
+pretokenizer (number runs in groups of three, Unicode general categories for
+the letter classes) with merge-free encoding of whole pieces.
 
 ## Building
 
