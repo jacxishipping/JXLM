@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA) (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA), MiMo-V2 (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -23,7 +23,7 @@ Verified end to end on OLMoE-1B-7B-Instruct (Q4_0) at roughly 11 tok/s on an
 8-core CPU.
 
 Upstream colibri's other families (DeepSeek-V4, GLM5,
-Inkling, MiMo2, Qwen4, Qwen-Image) load with a clear
+Inkling, Qwen4, Qwen-Image) load with a clear
 refusal naming the mechanism JXML has not ported yet (DeltaNet, the sparse
 indexer, looped layers, and so on) instead of misinterpreting their weights.
 
@@ -93,6 +93,19 @@ gate over the expanded context. The experts and the dense FFN use SiTU-GLU
 (`b1*tanh(g/b1)*sigmoid(g)` times `b2*tanh(u/b2)`), the MoE keeps the routed
 experts at a latent width with a routed norm before `up`, and the shared
 experts run at full width.
+
+MiMo-V2 is a hybrid stack whose sliding-window and full-attention layers
+differ in geometry, not just in rope: head count, kv heads, key width, value
+width and even the presence of an attention sink are per layer, and each
+layer's query, key and value come fused in one `attn_qkv` projection that is
+split by rows at load. Full layers keep a sink logit in the softmax
+denominator only, sliding layers mask to the last `sliding_window` tokens,
+keys and queries rotate partially (`rope_dim` of `head_dim`, half-split pairs)
+at the sliding or full theta, and values are scaled by
+`attention_value_scale` before caching. The MoE is a sigmoid router with an
+`e_score_correction_bias` that ranks experts for top-k without weighting them,
+optional top-k renormalisation and a routed scale; the dense layers are
+plain SwiGLU.
 
 ## Building
 

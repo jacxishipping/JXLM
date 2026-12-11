@@ -31,6 +31,9 @@ pub struct MoeConfig {
     pub n_head_kv: usize,
     /// attention head width; not always `n_embd / n_head` (Qwen3 uses 128)
     pub head_dim: usize,
+    /// value width per head (`attention.value_length`); 0 when the model
+    /// keeps it equal to `head_dim`
+    pub v_head_dim: usize,
     /// number of experts per layer; 0 in a dense model
     pub n_expert: usize,
     pub n_expert_used: usize,
@@ -101,6 +104,7 @@ const SUPPORTED_ARCHS: &[&str] = &[
     "flint",
     "kimi-k3",
     "lfm3",
+    "mimo2",
     "mistral-large4",
     "muse-spark",
     "olmoe",
@@ -117,7 +121,6 @@ fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
         "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
-        "mimo2" => "its attention variant",
         "qwen4exp" | "qwen4moe" => "hybrid linear attention, PLE and MTP heads",
         "qwenimage" => "it is a diffusion image model, not a text LLM",
         _ => return None,
@@ -127,6 +130,16 @@ fn unsupported_reason(arch: &str) -> Option<&'static str> {
 impl MoeConfig {
     pub fn head_dim(&self) -> usize {
         self.head_dim
+    }
+
+    /// Width of one value head: `attention.value_length` when the file
+    /// states it, else the key width.
+    pub fn v_head_dim(&self) -> usize {
+        if self.v_head_dim == 0 {
+            self.head_dim
+        } else {
+            self.v_head_dim
+        }
     }
 
     /// True when the layers route through experts.
@@ -144,7 +157,7 @@ impl MoeConfig {
             // head only, which is the HF layout; Muse Spark stores
             // llama.cpp-permuted rotary rows, which the loader un-permutes.
             // Qwen3.5/3.6 (qwen35.c rope_head_partial) also rotates (j, j + d/2)
-            "olmoe" | "lfm3" | "muse-spark" | "qwen35" | "qwen35moe" | "kimi-k3" => {
+            "olmoe" | "lfm3" | "muse-spark" | "qwen35" | "qwen35moe" | "kimi-k3" | "mimo2" => {
                 RopeLayout::HalfSplit
             }
             _ => RopeLayout::Interleaved,
@@ -159,6 +172,22 @@ impl MoeConfig {
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("missing metadata {k}"))
                 })
+        };
+        // Head geometry is sometimes stored per layer (MiMo-V2's hybrid
+        // stack has a different width for full and sliding layers); the
+        // model-wide value is then the widest layer.
+        let get_um = |k: &str| -> io::Result<usize> {
+            match g.get_meta(k) {
+                Some(MetaValue::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_u64())
+                    .max()
+                    .map(|v| v as usize)
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("empty metadata {k}"))
+                    }),
+                _ => get_u(k),
+            }
         };
         let arch = g
             .get_meta("general.architecture")
@@ -180,7 +209,7 @@ impl MoeConfig {
         }
         let p = |k: &str| format!("{arch}.{k}");
         let n_embd = get_u(&p("embedding_length"))?;
-        let n_head = get_u(&p("attention.head_count"))?;
+        let n_head = get_um(&p("attention.head_count"))?;
         let n_expert = get_u(&p("expert_count")).unwrap_or(0);
         let n_ff = get_u(&p("feed_forward_length"))?;
         let rms_eps = g
@@ -215,7 +244,8 @@ impl MoeConfig {
                 Some(v) => v.as_u64().unwrap_or(n_head as u64) as usize,
                 None => n_head,
             },
-            head_dim: get_u(&p("attention.key_length")).unwrap_or(n_embd / n_head),
+            head_dim: get_um(&p("attention.key_length")).unwrap_or(n_embd / n_head),
+            v_head_dim: get_um(&p("attention.value_length")).unwrap_or(0),
             n_expert,
             n_expert_used: get_u(&p("expert_used_count")).unwrap_or(0),
             n_ff_exp: get_u(&p("expert_feed_forward_length")).unwrap_or(n_ff),
@@ -354,6 +384,19 @@ impl QMat {
             ty,
             data,
             row_bytes,
+        }
+    }
+
+    /// A view of rows `start..end`, for splitting a fused projection
+    /// (`[Q|K|V]` in one tensor) into its parts.
+    pub fn rows_range(&self, start: usize, end: usize) -> QMat {
+        assert!(start <= end && end <= self.rows);
+        QMat {
+            rows: end - start,
+            cols: self.cols,
+            ty: self.ty,
+            data: self.data[start * self.row_bytes..end * self.row_bytes].to_vec(),
+            row_bytes: self.row_bytes,
         }
     }
 
@@ -938,6 +981,18 @@ pub struct Kda {
     pub norm: Vec<f32>,
 }
 
+/// Per-layer attention geometry of a hybrid stack whose sliding-window and
+/// full layers are shaped differently (MiMo-V2): head counts, key and value
+/// widths, and the scale applied to the values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AttnGeom {
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    pub v_head_dim: usize,
+    pub v_scale: f32,
+}
+
 pub struct Layer {
     pub attn_norm: Vec<f32>,
     pub wq: QMat,
@@ -1010,6 +1065,10 @@ pub struct Layer {
     pub ffn_resid: Option<(Vec<f32>, Vec<f32>)>,
     /// low-rank projections around the experts (Muse Spark)
     pub latent: Option<LatentMoe>,
+    /// this layer's attention shape when it differs from the model-wide one
+    /// (MiMo-V2); `wq`/`wk`/`wv` are the row slices of a fused qkv and the
+    /// KV cache rows are sized by it
+    pub attn_geom: Option<AttnGeom>,
 }
 
 /// Latent mixture of experts: the experts read a projection of the layer
@@ -1492,10 +1551,37 @@ impl MoeModel {
                     || g.tensor(&p("conv.in_proj.weight")).is_some());
             // Qwen3.5/3.6 alternates full attention with Gated DeltaNet
             // layers, which store their query, key and value fused.
-            let is_deltanet = g.tensor(&p("attn_qkv.weight")).is_some();
+            let is_deltanet = g.tensor(&p("attn_qkv.weight")).is_some()
+                && (g.tensor(&p("ssm_conv1d.weight")).is_some() || g.tensor(&p("ssm_a")).is_some());
             // Kimi-K3's KDA layers convolve their query, key and value.
             let is_kda = g.tensor(&p("attn_q_conv1d.weight")).is_some()
                 || g.tensor(&p("ssm_conv1d_q.weight")).is_some();
+            // MiMo-V2 is a hybrid stack whose sliding-window and full layers
+            // differ in head count, kv heads, key and value width, and value
+            // scale: each layer carries its own geometry, and its qkv comes
+            // as one fused `[Q|K|V]` projection.
+            let attn_geom = if cfg.arch == "mimo2" && !is_conv && !is_deltanet {
+                let pl = |key: &str, dflt: usize| {
+                    per_layer_usize(&g, &mp(key), cfg.n_layer)
+                        .and_then(|v| v.get(l).copied())
+                        .filter(|&v| v > 0)
+                        .unwrap_or(dflt)
+                };
+                Some(AttnGeom {
+                    n_head: pl("attention.head_count", cfg.n_head),
+                    n_head_kv: pl("attention.head_count_kv", cfg.n_head_kv),
+                    head_dim: pl("attention.key_length", cfg.head_dim()),
+                    v_head_dim: pl("attention.value_length", cfg.v_head_dim()),
+                    v_scale: g
+                        .get_meta(&mp("attention.value_scale"))
+                        .and_then(|v| v.as_f32())
+                        .unwrap_or(1.0),
+                })
+            } else {
+                None
+            };
+            let n_head_l = attn_geom.map_or(cfg.n_head, |a| a.n_head);
+            let head_dim_l = attn_geom.map_or(cfg.head_dim(), |a| a.head_dim);
             // Per-layer attention variants.
             let sliding_layer = sliding
                 .as_ref()
@@ -1523,8 +1609,8 @@ impl MoeModel {
             let rope_dim = rope_dims
                 .as_ref()
                 .and_then(|d| d.get(l).copied())
-                .unwrap_or(cfg.head_dim())
-                .min(cfg.head_dim())
+                .unwrap_or(head_dim_l)
+                .min(head_dim_l)
                 & !1;
             let theta = if sliding_layer {
                 theta_swa.unwrap_or(cfg.rope_theta)
@@ -1781,6 +1867,28 @@ impl MoeModel {
             let stub = || QMat::new(1, 1, GgmlType::F32, vec![0u8; 4]);
             let (mut wq, mut wk, wv, wo) = if mla.is_some() || is_conv || is_deltanet {
                 (stub(), stub(), stub(), stub())
+            } else if let Some(ag) = attn_geom {
+                let qkv = load_qmat(&g, &p("attn_qkv.weight"))?;
+                let (q, k) = (ag.n_head * ag.head_dim, ag.n_head_kv * ag.head_dim);
+                let v = ag.n_head_kv * ag.v_head_dim;
+                if (qkv.rows, qkv.cols) != (q + k + v, cfg.n_embd) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: attn_qkv is {}x{}, expected {}x{}",
+                            qkv.rows,
+                            qkv.cols,
+                            q + k + v,
+                            cfg.n_embd
+                        ),
+                    ));
+                }
+                (
+                    qkv.rows_range(0, q),
+                    qkv.rows_range(q, q + k),
+                    qkv.rows_range(q + k, q + k + v),
+                    load_qmat(&g, &p("attn_output.weight"))?,
+                )
             } else {
                 (
                     load_qmat(&g, &p("attn_q.weight"))?,
@@ -1801,7 +1909,7 @@ impl MoeModel {
             let q_rows = if is_kda {
                 cfg.kda_heads * cfg.kda_hd
             } else {
-                cfg.n_head * cfg.head_dim()
+                n_head_l * head_dim_l
             };
             let attn_gate = mla.is_none() && !is_deltanet && wq.rows == 2 * q_rows;
             if mla.is_none() && !is_conv && !is_deltanet && wq.rows != q_rows && !attn_gate {
@@ -1810,19 +1918,19 @@ impl MoeModel {
                     format!(
                         "layer {l}: attn_q is {} rows, expected {} (or twice that with an output gate)",
                         wq.rows,
-                        cfg.n_head * cfg.head_dim()
+                        n_head_l * head_dim_l
                     ),
                 ));
             }
             let sinks = optional_vec("attn_sinks.weight")?;
             if let Some(s) = &sinks {
-                if s.len() != cfg.n_head {
+                if s.len() != n_head_l {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "layer {l}: {} attention sinks for {} heads",
                             s.len(),
-                            cfg.n_head
+                            n_head_l
                         ),
                     ));
                 }
@@ -2349,6 +2457,7 @@ impl MoeModel {
                 attn_resid: resid("attn_resid")?,
                 ffn_resid: resid("ffn_resid")?,
                 latent,
+                attn_geom,
             });
         }
         // An MLA layer caches a shared latent plus the roped key instead of
@@ -2367,11 +2476,16 @@ impl MoeModel {
                 // lives in `dn_rec`
                 None if l.deltanet.is_some() || l.kda.is_some() => (Vec::new(), Vec::new()),
                 None => {
-                    let kv_dim = cfg.n_head_kv * cfg.head_dim();
-                    (
-                        vec![0f32; cfg.n_ctx * kv_dim],
-                        vec![0f32; cfg.n_ctx * kv_dim],
-                    )
+                    // a hybrid layer may keep narrower keys or values than
+                    // the model-wide geometry (MiMo)
+                    let (kdim, vdim) = l.attn_geom.map_or(
+                        (
+                            cfg.n_head_kv * cfg.head_dim(),
+                            cfg.n_head_kv * cfg.head_dim(),
+                        ),
+                        |a| (a.n_head_kv * a.head_dim, a.n_head_kv * a.v_head_dim),
+                    );
+                    (vec![0f32; cfg.n_ctx * kdim], vec![0f32; cfg.n_ctx * vdim])
                 }
             })
             .collect();
@@ -2467,8 +2581,6 @@ impl MoeModel {
             pos0 + batch,
             self.cfg.n_ctx
         );
-        let group = n_head / n_head_kv;
-        let scale = 1.0 / (hd as f32).sqrt();
 
         let mut x = vec![0f32; batch * n_embd];
         for (b, &t) in tokens.iter().enumerate() {
@@ -2486,10 +2598,23 @@ impl MoeModel {
 
         let mut h = vec![0f32; batch * n_embd];
         // q holds n_head blocks of `q_head_dim` = head_dim, or twice that when
-        // each head carries an output gate next to its query.
-        let mut q = vec![0f32; batch * n_embd * 2];
-        let mut k = vec![0f32; batch * kv_dim];
-        let mut v = vec![0f32; batch * kv_dim];
+        // each head carries an output gate next to its query. A hybrid stack
+        // (MiMo) sizes its layers differently, so the buffers take the widest.
+        let widest = |f: &dyn Fn(AttnGeom) -> usize, dflt: usize| {
+            self.layers
+                .iter()
+                .filter_map(|l| l.attn_geom)
+                .map(f)
+                .max()
+                .unwrap_or(0)
+                .max(dflt)
+        };
+        let max_q = widest(&|g| g.n_head * g.head_dim * 2, n_embd * 2);
+        let max_k = widest(&|g| g.n_head_kv * g.head_dim, kv_dim);
+        let max_v = widest(&|g| g.n_head_kv * g.v_head_dim, kv_dim);
+        let mut q = vec![0f32; batch * max_q];
+        let mut k = vec![0f32; batch * max_k];
+        let mut v = vec![0f32; batch * max_v];
         // Kimi-K3's AttnRes keeps one prefix snapshot per block boundary and
         // mixes them into each sub-layer's input instead of a plain residual
         // add. The snapshots and the live count are per forward call.
@@ -2660,11 +2785,27 @@ impl MoeModel {
                 self.forward_ffn_layer(layer, &mut x, batch)?;
                 continue;
             }
-            let q_head_dim = if layer.attn_gate { hd * 2 } else { hd };
-            let q_dim = n_head * q_head_dim;
+            // this layer's attention shape: a hybrid stack (MiMo) sizes its
+            // sliding-window and full layers differently
+            let (ag_nh, ag_nkv, ag_hd, ag_vd, ag_vs) = match layer.attn_geom {
+                Some(g) => (g.n_head, g.n_head_kv, g.head_dim, g.v_head_dim, g.v_scale),
+                None => (n_head, n_head_kv, hd, self.cfg.v_head_dim(), 1.0),
+            };
+            let ag_kv = ag_nkv * ag_hd;
+            let ag_vdim = ag_nkv * ag_vd;
+            let ag_group = ag_nh / ag_nkv;
+            let ag_scale = 1.0 / (ag_hd as f32).sqrt();
+            let q_head_dim = if layer.attn_gate { ag_hd * 2 } else { ag_hd };
+            let q_dim = ag_nh * q_head_dim;
             layer.wq.matmul(&h, &mut q[..batch * q_dim], batch);
-            layer.wk.matmul(&h, &mut k, batch);
-            layer.wv.matmul(&h, &mut v, batch);
+            layer.wk.matmul(&h, &mut k[..batch * ag_kv], batch);
+            layer.wv.matmul(&h, &mut v[..batch * ag_vdim], batch);
+            // MiMo scales the values before they are cached
+            if ag_vs != 1.0 {
+                for x in v[..batch * ag_vdim].iter_mut() {
+                    *x *= ag_vs;
+                }
+            }
             for b in 0..batch {
                 if let Some(bias) = &layer.q_bias {
                     for (qi, &bi) in q[b * q_dim..(b + 1) * q_dim].iter_mut().zip(bias) {
@@ -2672,12 +2813,12 @@ impl MoeModel {
                     }
                 }
                 if let Some(bias) = &layer.k_bias {
-                    for (ki, &bi) in k[b * kv_dim..(b + 1) * kv_dim].iter_mut().zip(bias) {
+                    for (ki, &bi) in k[b * ag_kv..(b + 1) * ag_kv].iter_mut().zip(bias) {
                         *ki += bi;
                     }
                 }
                 if let Some(bias) = &layer.v_bias {
-                    for (vi, &bi) in v[b * kv_dim..(b + 1) * kv_dim].iter_mut().zip(bias) {
+                    for (vi, &bi) in v[b * ag_vdim..(b + 1) * ag_vdim].iter_mut().zip(bias) {
                         *vi += bi;
                     }
                 }
@@ -2686,49 +2827,48 @@ impl MoeModel {
             for b in 0..batch {
                 let pos = pos0 + b;
                 let qb = &mut q[b * q_dim..(b + 1) * q_dim];
-                let kb = &mut k[b * kv_dim..(b + 1) * kv_dim];
+                let kb = &mut k[b * ag_kv..(b + 1) * ag_kv];
                 if let Some(w) = &layer.q_norm {
                     if layer.attn_gate {
                         // the norm covers the query half only, head by head
-                        for hh in 0..n_head {
-                            let s = &mut qb[hh * q_head_dim..hh * q_head_dim + hd];
+                        for hh in 0..ag_nh {
+                            let s = &mut qb[hh * q_head_dim..hh * q_head_dim + ag_hd];
                             qk_norm(s, w, 1, self.cfg.rms_eps);
                         }
                     } else {
-                        qk_norm(qb, w, n_head, self.cfg.rms_eps);
+                        qk_norm(qb, w, ag_nh, self.cfg.rms_eps);
                     }
                 }
                 if let Some(w) = &layer.k_norm {
-                    qk_norm(kb, w, n_head_kv, self.cfg.rms_eps);
+                    qk_norm(kb, w, ag_nkv, self.cfg.rms_eps);
                 }
                 if let Some(rope) = &layer.rope {
                     // the gate half of a head is never rotated
-                    rope.apply(qb, n_head, q_head_dim, pos);
-                    rope.apply(kb, n_head_kv, hd, pos);
+                    rope.apply(qb, ag_nh, q_head_dim, pos);
+                    rope.apply(kb, ag_nkv, ag_hd, pos);
                 }
             }
 
             let (kcache, vcache) = &mut self.kv[li];
             for b in 0..batch {
                 let p = pos0 + b;
-                kcache[p * kv_dim..(p + 1) * kv_dim]
-                    .copy_from_slice(&k[b * kv_dim..(b + 1) * kv_dim]);
-                vcache[p * kv_dim..(p + 1) * kv_dim]
-                    .copy_from_slice(&v[b * kv_dim..(b + 1) * kv_dim]);
+                kcache[p * ag_kv..(p + 1) * ag_kv].copy_from_slice(&k[b * ag_kv..(b + 1) * ag_kv]);
+                vcache[p * ag_vdim..(p + 1) * ag_vdim]
+                    .copy_from_slice(&v[b * ag_vdim..(b + 1) * ag_vdim]);
             }
 
-            let mut attn = vec![0f32; batch * n_embd];
+            let mut attn = vec![0f32; batch * ag_nh * ag_vd];
             let window = layer.window;
             let sinks = layer.sinks.as_deref();
             let attn_gate = layer.attn_gate;
             {
                 use rayon::prelude::*;
-                attn.par_chunks_mut(hd).enumerate().for_each(|(i, out)| {
-                    let b = i / n_head;
-                    let hh = i % n_head;
-                    let kvh = hh / group;
-                    let qbase = (b * n_head + hh) * q_head_dim;
-                    let qh = &q[qbase..qbase + hd];
+                attn.par_chunks_mut(ag_vd).enumerate().for_each(|(i, out)| {
+                    let b = i / ag_nh;
+                    let hh = i % ag_nh;
+                    let kvh = hh / ag_group;
+                    let qbase = (b * ag_nh + hh) * q_head_dim;
+                    let qh = &q[qbase..qbase + ag_hd];
                     let n_pos = pos0 + b + 1;
                     // a sliding layer sees only its last `window` positions
                     let lo = window.map_or(0, |w| n_pos.saturating_sub(w));
@@ -2739,8 +2879,8 @@ impl MoeModel {
                     let mut scores = vec![0f32; n_att + usize::from(sink.is_some())];
                     for (k, s) in scores[..n_att].iter_mut().enumerate() {
                         let tt = lo + k;
-                        let kt = &kcache[tt * kv_dim + kvh * hd..tt * kv_dim + (kvh + 1) * hd];
-                        *s = dot(qh, kt) * scale;
+                        let kt = &kcache[tt * ag_kv + kvh * ag_hd..tt * ag_kv + (kvh + 1) * ag_hd];
+                        *s = dot(qh, kt) * ag_scale;
                     }
                     if let Some(s) = sink {
                         scores[n_att] = s;
@@ -2749,21 +2889,22 @@ impl MoeModel {
                     out.fill(0.0);
                     for (k, &w) in scores[..n_att].iter().enumerate() {
                         let tt = lo + k;
-                        let vt = &vcache[tt * kv_dim + kvh * hd..tt * kv_dim + (kvh + 1) * hd];
-                        for j in 0..hd {
+                        let vt =
+                            &vcache[tt * ag_vdim + kvh * ag_vd..tt * ag_vdim + (kvh + 1) * ag_vd];
+                        for j in 0..ag_vd {
                             out[j] += w * vt[j];
                         }
                     }
                     if attn_gate {
-                        for j in 0..hd {
-                            out[j] *= sigmoid(q[qbase + hd + j]);
+                        for j in 0..ag_hd {
+                            out[j] *= sigmoid(q[qbase + ag_hd + j]);
                         }
                     }
                 });
             }
             // Muse Spark normalizes each head's context without a weight
             if layer.attn_out_norm {
-                for row in attn.chunks_mut(hd) {
+                for row in attn.chunks_mut(ag_vd) {
                     let n = rmsnorm_plain(row, self.cfg.rms_eps);
                     row.copy_from_slice(&n);
                 }
@@ -2774,10 +2915,10 @@ impl MoeModel {
             if let Some(gate) = &layer.head_gate {
                 let mut g = vec![0f32; batch * gate.rows];
                 gate.matmul(&h, &mut g, batch);
-                if gate.rows == n_head {
-                    for i in 0..batch * n_head {
+                if gate.rows == ag_nh {
+                    for i in 0..batch * ag_nh {
                         let g = sigmoid(g[i]);
-                        for v in &mut attn[i * hd..(i + 1) * hd] {
+                        for v in &mut attn[i * ag_vd..(i + 1) * ag_vd] {
                             *v *= g;
                         }
                     }
@@ -3502,6 +3643,7 @@ mod tests {
             n_head,
             n_head_kv: n_head,
             head_dim: n_embd / n_head,
+            v_head_dim: 0,
             n_expert,
             n_expert_used: n_used,
             n_ff_exp: n_ff,
@@ -3562,6 +3704,7 @@ mod tests {
                 },
                 layers: (0..n_layer)
                     .map(|_| Layer {
+                        attn_geom: None,
                         attn_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
                         wq: f32_mat(s, n_embd, n_embd, 0.2),
                         wk: f32_mat(s, n_embd, n_embd, 0.2),
@@ -7757,6 +7900,479 @@ mod tests {
         assert_eq!(model.conv[1].len(), 0);
 
         let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    /// MiMo's rotate-half rope: pairs `(i, i + dim/2)` over the first `dim`
+    /// elements of a head.
+    fn rope_half_dim(x: &mut [f32], pos: usize, theta: f32, dim: usize) {
+        let half = dim / 2;
+        for i in 0..half {
+            let inv = 1.0 / theta.powf((2 * i) as f32 / dim as f32);
+            let (s, c) = (inv * pos as f32).sin_cos();
+            let (a, b) = (x[i], x[i + half]);
+            x[i] = a * c - b * s;
+            x[i + half] = b * c + a * s;
+        }
+    }
+
+    /// One attention geometry of the MiMo fixture: MiMo's full and sliding
+    /// layers are shaped differently, so each kind carries its own head
+    /// counts, widths, rope length, theta, window and sinks.
+    struct MimoKind {
+        heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        v_dim: usize,
+        rope_dim: usize,
+        theta: f32,
+        window: Option<usize>,
+        sinks: Option<Vec<f32>>,
+    }
+
+    struct MimoLayer {
+        kind: usize,
+        attn_norm: Vec<f32>,
+        /// fused `[Q|K|V]` projection: `heads*hd + kv*hd + kv*vd` rows, `n_embd` wide
+        qkv: Vec<f32>,
+        wo: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        /// dense FFN (gate, up, down) of a non-MoE layer
+        dense: Option<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        router: Option<Vec<f32>>,
+        bias: Vec<f32>,
+        experts: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+    }
+
+    /// A tiny MiMo-V2: a hybrid stack whose full layers have fewer, wider heads
+    /// with sinks, while its sliding layer has more, narrower heads, one kv head
+    /// and a window. Every qkv is fused, the first layer is dense and the rest
+    /// route with a sigmoid gate, a selection bias, top-k renormalization and a
+    /// routed scale.
+    struct MimoFixture {
+        n_embd: usize,
+        vocab: usize,
+        n_expert: usize,
+        topk: usize,
+        ff_exp: usize,
+        ff_dense: usize,
+        eps: f32,
+        v_scale: f32,
+        route_scale: f32,
+        kinds: Vec<MimoKind>,
+        pattern: Vec<usize>,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<MimoLayer>,
+    }
+
+    impl MimoFixture {
+        fn new() -> Self {
+            let (n_embd, vocab) = (16usize, 8usize);
+            let (n_expert, topk) = (3usize, 2usize);
+            let (ff_exp, ff_dense) = (6usize, 8usize);
+            let mut r = Lcg(0x5eed_11a6);
+            let kinds = vec![
+                // full attention: two wide heads, a long rope, sinks
+                MimoKind {
+                    heads: 2,
+                    kv_heads: 2,
+                    head_dim: 4,
+                    v_dim: 4,
+                    rope_dim: 4,
+                    theta: 10_000.0,
+                    window: None,
+                    sinks: Some(r.vec(2, 0.4)),
+                },
+                // sliding window: four narrow heads over one kv head
+                MimoKind {
+                    heads: 4,
+                    kv_heads: 1,
+                    head_dim: 4,
+                    v_dim: 2,
+                    rope_dim: 2,
+                    theta: 1_000.0,
+                    window: Some(2),
+                    sinks: None,
+                },
+            ];
+            let pattern = vec![0usize, 1, 0];
+            let mut layers = Vec::new();
+            for (l, &kind) in pattern.iter().enumerate() {
+                let k = &kinds[kind];
+                let q = k.heads * k.head_dim;
+                let kd = k.kv_heads * k.head_dim;
+                let v = k.kv_heads * k.v_dim;
+                let moe = l > 0;
+                layers.push(MimoLayer {
+                    kind,
+                    attn_norm: r.unit(n_embd),
+                    qkv: r.vec((q + kd + v) * n_embd, 0.4),
+                    wo: r.vec(n_embd * k.heads * k.v_dim, 0.4),
+                    ffn_norm: r.unit(n_embd),
+                    dense: (!moe).then(|| {
+                        (
+                            r.vec(ff_dense * n_embd, 0.4),
+                            r.vec(ff_dense * n_embd, 0.4),
+                            r.vec(n_embd * ff_dense, 0.4),
+                        )
+                    }),
+                    router: moe.then(|| r.vec(n_expert * n_embd, 0.5)),
+                    bias: if moe {
+                        r.vec(n_expert, 0.4)
+                    } else {
+                        Vec::new()
+                    },
+                    experts: if moe {
+                        (0..n_expert)
+                            .map(|_| {
+                                (
+                                    r.vec(ff_exp * n_embd, 0.4),
+                                    r.vec(ff_exp * n_embd, 0.4),
+                                    r.vec(n_embd * ff_exp, 0.4),
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+            Self {
+                n_embd,
+                vocab,
+                n_expert,
+                topk,
+                ff_exp,
+                ff_dense,
+                eps: 1e-5,
+                v_scale: 0.5,
+                route_scale: 2.5,
+                kinds,
+                pattern,
+                embd: r.vec(vocab * n_embd, 0.4),
+                out_norm: r.unit(n_embd),
+                layers,
+            }
+        }
+
+        /// Naive single-token forward written from `mimo.c`'s maths.
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (e, eps) = (self.n_embd, self.eps);
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| self.embd[t as usize * e..(t as usize + 1) * e].to_vec())
+                .collect();
+            for layer in &self.layers {
+                let k = &self.kinds[layer.kind];
+                let (nh, nkv, hd, vd) = (k.heads, k.kv_heads, k.head_dim, k.v_dim);
+                let (group, q_dim, kv_dim, v_dim) = (nh / nkv, nh * hd, nkv * hd, nkv * vd);
+                let mut keys: Vec<Vec<f32>> = Vec::new();
+                let mut vals: Vec<Vec<f32>> = Vec::new();
+                for (pos, cur) in x.iter_mut().enumerate() {
+                    let h = rmsnorm(cur, &layer.attn_norm, eps);
+                    let qkv = matvec(&layer.qkv, &h, q_dim + kv_dim + v_dim);
+                    let mut q = qkv[..q_dim].to_vec();
+                    let mut kk = qkv[q_dim..q_dim + kv_dim].to_vec();
+                    let mut v = qkv[q_dim + kv_dim..].to_vec();
+                    for hh in 0..nh {
+                        rope_half_dim(&mut q[hh * hd..(hh + 1) * hd], pos, k.theta, k.rope_dim);
+                    }
+                    for hh in 0..nkv {
+                        rope_half_dim(&mut kk[hh * hd..(hh + 1) * hd], pos, k.theta, k.rope_dim);
+                    }
+                    for vi in &mut v {
+                        *vi *= self.v_scale;
+                    }
+                    keys.push(kk);
+                    vals.push(v);
+                    let n_pos = pos + 1;
+                    let lo = k.window.map_or(0, |w| n_pos.saturating_sub(w));
+                    let mut attn = vec![0f32; nh * vd];
+                    for hh in 0..nh {
+                        let kvh = hh / group;
+                        let qh = &q[hh * hd..(hh + 1) * hd];
+                        let mut scores: Vec<f32> = (lo..n_pos)
+                            .map(|t| {
+                                dot(qh, &keys[t][kvh * hd..(kvh + 1) * hd]) / (hd as f32).sqrt()
+                            })
+                            .collect();
+                        // the sink only enters the softmax denominator
+                        if let Some(s) = &k.sinks {
+                            scores.push(s[hh]);
+                        }
+                        softmax(&mut scores);
+                        for (i, t) in (lo..n_pos).enumerate() {
+                            for j in 0..vd {
+                                attn[hh * vd + j] += scores[i] * vals[t][kvh * vd + j];
+                            }
+                        }
+                    }
+                    let o = matvec(&layer.wo, &attn, e);
+                    for (xi, oi) in cur.iter_mut().zip(&o) {
+                        *xi += oi;
+                    }
+
+                    let h2 = rmsnorm(cur, &layer.ffn_norm, eps);
+                    let ff = match &layer.dense {
+                        Some((wg, wu, wd)) => {
+                            let g = matvec(wg, &h2, self.ff_dense);
+                            let u = matvec(wu, &h2, self.ff_dense);
+                            let gu: Vec<f32> =
+                                g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                            matvec(wd, &gu, e)
+                        }
+                        None => {
+                            let scores: Vec<f32> =
+                                matvec(layer.router.as_ref().unwrap(), &h2, self.n_expert)
+                                    .iter()
+                                    .map(|&s| sigmoid(s))
+                                    .collect();
+                            // the bias only ranks the experts, the weights
+                            // stay the raw scores
+                            let rank = |i: usize| scores[i] + layer.bias[i];
+                            let mut order: Vec<usize> = (0..self.n_expert).collect();
+                            order.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)));
+                            let top = &order[..self.topk];
+                            let wsum: f32 = top.iter().map(|&i| scores[i]).sum();
+                            let mut moe = vec![0f32; e];
+                            for &i in top {
+                                let (wg, wu, wd) = &layer.experts[i];
+                                let g = matvec(wg, &h2, self.ff_exp);
+                                let u = matvec(wu, &h2, self.ff_exp);
+                                let gu: Vec<f32> =
+                                    g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                                let w = self.route_scale * scores[i] / wsum;
+                                for (m, d) in moe.iter_mut().zip(matvec(wd, &gu, e)) {
+                                    *m += w * d;
+                                }
+                            }
+                            moe
+                        }
+                    };
+                    for (xi, f) in cur.iter_mut().zip(&ff) {
+                        *xi += f;
+                    }
+                }
+            }
+            let h = rmsnorm(x.last().unwrap(), &self.out_norm, eps);
+            matvec(&self.embd, &h, self.vocab)
+        }
+
+        /// Write the model as a GGUF, with no `output.weight` (tied embeddings).
+        fn write_gguf(&self, path: &std::path::Path) {
+            use MetaValue::{Array, Bool, String as MString, F32, U32};
+            let e = self.n_embd;
+            let per_layer = |f: &dyn Fn(&MimoKind) -> MetaValue| {
+                Array(self.pattern.iter().map(|&k| f(&self.kinds[k])).collect())
+            };
+            let meta: Vec<(&str, MetaValue)> = vec![
+                ("general.architecture", MString("mimo2".into())),
+                ("mimo2.context_length", U32(16)),
+                ("mimo2.embedding_length", U32(e as u32)),
+                ("mimo2.block_count", U32(self.layers.len() as u32)),
+                ("mimo2.feed_forward_length", U32(self.ff_dense as u32)),
+                ("mimo2.expert_feed_forward_length", U32(self.ff_exp as u32)),
+                ("mimo2.expert_count", U32(self.n_expert as u32)),
+                ("mimo2.expert_used_count", U32(self.topk as u32)),
+                (
+                    "mimo2.attention.head_count",
+                    per_layer(&|k| U32(k.heads as u32)),
+                ),
+                (
+                    "mimo2.attention.head_count_kv",
+                    per_layer(&|k| U32(k.kv_heads as u32)),
+                ),
+                (
+                    "mimo2.attention.key_length",
+                    per_layer(&|k| U32(k.head_dim as u32)),
+                ),
+                (
+                    "mimo2.attention.value_length",
+                    per_layer(&|k| U32(k.v_dim as u32)),
+                ),
+                ("mimo2.attention.value_scale", F32(self.v_scale)),
+                ("mimo2.attention.layer_norm_rms_epsilon", F32(self.eps)),
+                (
+                    "mimo2.attention.sliding_window",
+                    per_layer(&|k| U32(k.window.unwrap_or(0) as u32)),
+                ),
+                (
+                    "mimo2.attention.sliding_window_pattern",
+                    per_layer(&|k| Bool(k.window.is_some())),
+                ),
+                (
+                    "mimo2.rope.dimension_count",
+                    per_layer(&|k| U32(k.rope_dim as u32)),
+                ),
+                ("mimo2.rope.freq_base", F32(10_000.0)),
+                ("mimo2.rope.freq_base_swa", F32(1_000.0)),
+                ("mimo2.expert_gating_func", U32(2)),
+                ("mimo2.expert_weights_norm", Bool(true)),
+                ("mimo2.expert_weights_scale", F32(self.route_scale)),
+                (
+                    "tokenizer.ggml.tokens",
+                    Array((0..self.vocab).map(|i| MString(format!("t{i}"))).collect()),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![e as u64, self.vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![e as u64],
+                    self.out_norm.clone(),
+                ),
+            ];
+            for (l, layer) in self.layers.iter().enumerate() {
+                let k = &self.kinds[layer.kind];
+                let p = |n: &str| format!("blk.{l}.{n}");
+                let q = (k.heads * k.head_dim) as u64;
+                let kd = (k.kv_heads * k.head_dim) as u64;
+                let v = (k.kv_heads * k.v_dim) as u64;
+                owned.push((
+                    p("attn_norm.weight"),
+                    vec![e as u64],
+                    layer.attn_norm.clone(),
+                ));
+                owned.push((
+                    p("attn_qkv.weight"),
+                    vec![e as u64, q + kd + v],
+                    layer.qkv.clone(),
+                ));
+                owned.push((
+                    p("attn_output.weight"),
+                    vec![k.heads as u64 * k.v_dim as u64, e as u64],
+                    layer.wo.clone(),
+                ));
+                if let Some(s) = &k.sinks {
+                    owned.push((p("attn_sinks.weight"), vec![k.heads as u64], s.clone()));
+                }
+                owned.push((p("ffn_norm.weight"), vec![e as u64], layer.ffn_norm.clone()));
+                match &layer.dense {
+                    Some((wg, wu, wd)) => {
+                        owned.push((
+                            p("ffn_gate.weight"),
+                            vec![e as u64, self.ff_dense as u64],
+                            wg.clone(),
+                        ));
+                        owned.push((
+                            p("ffn_up.weight"),
+                            vec![e as u64, self.ff_dense as u64],
+                            wu.clone(),
+                        ));
+                        owned.push((
+                            p("ffn_down.weight"),
+                            vec![self.ff_dense as u64, e as u64],
+                            wd.clone(),
+                        ));
+                    }
+                    None => {
+                        let (ne, fe) = (self.n_expert, self.ff_exp);
+                        owned.push((
+                            p("ffn_gate_inp.weight"),
+                            vec![e as u64, ne as u64],
+                            layer.router.clone().unwrap(),
+                        ));
+                        owned.push((p("exp_probs_b.bias"), vec![ne as u64], layer.bias.clone()));
+                        let mut eg = Vec::with_capacity(ne * fe * e);
+                        let mut eu = Vec::with_capacity(ne * fe * e);
+                        let mut ed = Vec::with_capacity(ne * e * fe);
+                        for (wg, wu, wd) in &layer.experts {
+                            eg.extend_from_slice(wg);
+                            eu.extend_from_slice(wu);
+                            ed.extend_from_slice(wd);
+                        }
+                        owned.push((
+                            p("ffn_gate_exps.weight"),
+                            vec![e as u64, fe as u64, ne as u64],
+                            eg,
+                        ));
+                        owned.push((
+                            p("ffn_up_exps.weight"),
+                            vec![e as u64, fe as u64, ne as u64],
+                            eu,
+                        ));
+                        owned.push((
+                            p("ffn_down_exps.weight"),
+                            vec![fe as u64, e as u64, ne as u64],
+                            ed,
+                        ));
+                    }
+                }
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, d, v)| (n.as_str(), d.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn mimo2_gguf_matches_a_reference_forward() {
+        let fixture = MimoFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-mimo2-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4, 2])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+        let cfg = &model.cfg;
+
+        assert_eq!(cfg.arch, "mimo2");
+        assert_eq!(MoeConfig::rope_layout("mimo2"), RopeLayout::HalfSplit);
+        assert_eq!(cfg.v_head_dim, 4);
+        assert!(cfg.is_moe() && cfg.router_sigmoid && cfg.norm_topk);
+        assert_eq!(cfg.routed_scale, fixture.route_scale);
+
+        // each layer carries its own geometry: the full layers have two heads
+        // with sinks, the sliding one four narrow heads inside a window
+        let full = &fixture.kinds[0];
+        let win = &fixture.kinds[1];
+        let geom = |k: &MimoKind| {
+            Some(AttnGeom {
+                n_head: k.heads,
+                n_head_kv: k.kv_heads,
+                head_dim: k.head_dim,
+                v_head_dim: k.v_dim,
+                v_scale: fixture.v_scale,
+            })
+        };
+        let (l0, l1, l2) = (&model.layers[0], &model.layers[1], &model.layers[2]);
+        assert_eq!(l0.attn_geom, geom(full));
+        assert_eq!(l1.attn_geom, geom(win));
+        assert_eq!(l2.attn_geom, geom(full));
+        assert_eq!(l0.window, None);
+        assert_eq!(l1.window, win.window);
+        assert_eq!(l0.rope.as_ref().unwrap().dim(), full.rope_dim);
+        assert_eq!(l1.rope.as_ref().unwrap().dim(), win.rope_dim);
+        assert!(l0.sinks.is_some() && l1.sinks.is_none());
+        assert!(l0.router.is_none() && l0.dense.is_some());
+        assert!(l1.router.is_some() && l2.router.is_some());
+        // the fused qkv was split, and each layer's KV cache has its width
+        assert_eq!(l1.wq.rows, win.heads * win.head_dim);
+        assert_eq!(l1.wk.rows, win.kv_heads * win.head_dim);
+        assert_eq!(l1.wv.rows, win.kv_heads * win.v_dim);
+        assert_eq!(l1.wo.cols, win.heads * win.v_dim);
+        assert_eq!(model.kv[0].0.len(), 16 * full.kv_heads * full.head_dim);
+        assert_eq!(model.kv[0].1.len(), 16 * full.kv_heads * full.v_dim);
+        assert_eq!(model.kv[1].0.len(), 16 * win.kv_heads * win.head_dim);
+        assert_eq!(model.kv[1].1.len(), 16 * win.kv_heads * win.v_dim);
+
+        let want = fixture.forward(&[5, 1, 4, 2]);
         assert_eq!(logits.len(), want.len());
         for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
             assert!(
