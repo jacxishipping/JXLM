@@ -1,16 +1,16 @@
-//! `colmoe`: load an OLMoE GGUF and generate text with it.
+//! `jxml`: load an OLMoE GGUF and generate text with it.
 
-use colmoe::gguf::{GgufFile, MetaValue};
-use colmoe::model::MoeModel;
-use colmoe::sample::{sample, Rng, SampleParams};
-use colmoe::tokenizer::{BpeConfig, Tokenizer};
+use jxml::gguf::{GgufFile, MetaValue};
+use jxml::model::MoeModel;
+use jxml::sample::{sample, Rng, SampleParams};
+use jxml::tokenizer::{BpeConfig, Tokenizer};
 use std::io::{self, Write};
 use std::time::Instant;
 
 const USAGE: &str = "\
-colmoe - MoE inference engine
+jxml - MoE inference engine
 
-usage: colmoe <model.gguf> [options]
+usage: jxml <model.gguf> [options]
 
 options:
   -p, --prompt <TEXT>     prompt to continue (default: empty)

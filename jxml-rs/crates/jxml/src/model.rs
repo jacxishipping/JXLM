@@ -7,7 +7,8 @@
 //! logits, weights renormalized over the selected k, as OLMoE's
 //! `norm_topk_prob` does) and adds an optional shared FFN output.
 //!
-//! Attention follows `colibri/c/olmoe.c`: q/k are RMS-normalized over the
+//! Attention follows the upstream OLMoE reference (`olmoe.c`): q/k are
+//! RMS-normalized over the
 //! whole hidden vector with per-layer weights, then rotated per head in the
 //! half-split (GPT-NeoX / HF `rotate_half`) layout.
 
