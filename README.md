@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA), MiMo-V2 (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA), MiMo-V2, Inkling (tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -106,6 +106,20 @@ at the sliding or full theta, and values are scaled by
 `e_score_correction_bias` that ranks experts for top-k without weighting them,
 optional top-k renormalisation and a routed scale; the dense layers are
 plain SwiGLU.
+
+Inkling has no rotary positions at all: attention is plain GQA whose scores
+carry a learned relative-position bias, mixed per layer from a
+`[d_rel, extent]` bank by a `[heads * d_rel, hidden]` projection, where the
+extent is the sliding window on sliding layers and the full
+`relative_bias_extent` on global ones. Global layers also apply a
+log-length scale `1 + alpha * ln((pos + 1) / floor)` once the position
+passes the floor. Every sub-layer output passes through its own depthwise
+short convolution (kernel `sconv_kernel_size`, one ring of raw inputs per
+channel, residual added inside), so key, value, attention and MLP each keep
+convolution state. The MoE ranks experts by `sigmoid(logit) + bias` and
+normalises the routed and shared weights together, the logits are divided by
+`logits_mup_width_multiplier`, and the embedding is RMS-normalised after
+lookup.
 
 ## Building
 

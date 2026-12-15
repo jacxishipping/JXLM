@@ -92,6 +92,26 @@ pub struct MoeConfig {
     pub res_bs: usize,
     /// SiTU-GLU bounds `(beta, linear_beta)` of the Kimi-K3 experts
     pub situ: Option<(f32, f32)>,
+    /// Inkling's learned relative-position bias: width of the per-head
+    /// mixing vector and the number of distances the layer banks cover
+    /// (`relative_bias_dim`, `relative_bias_extent`)
+    pub d_rel: usize,
+    pub rel_extent: usize,
+    /// Inkling's log-length scaling: past `log_floor` positions the score
+    /// scale of a global layer grows by `log_alpha * ln(pos / log_floor)`
+    pub log_floor: f32,
+    pub log_alpha: f32,
+    /// Inkling's depthwise short-convolution width (`sconv_kernel_size`)
+    pub sconv_k: usize,
+    /// Inkling divides the final hidden vector by this before the output
+    /// projection (`logits_mup_width_multiplier`)
+    pub mup: f32,
+    /// shared experts per MoE layer (`expert_shared_count`)
+    pub n_shared: usize,
+    /// Inkling's routing: the shared experts' gate rows sit after the routed
+    /// ones in the router, and every weight (routed and shared) is
+    /// renormalised together, including `expert_weights_scale`
+    pub inkling: bool,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -102,6 +122,7 @@ pub struct MoeConfig {
 const SUPPORTED_ARCHS: &[&str] = &[
     "glm-dsa",
     "flint",
+    "inkling",
     "kimi-k3",
     "lfm3",
     "mimo2",
@@ -120,7 +141,7 @@ const SUPPORTED_ARCHS: &[&str] = &[
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
         "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
-        "inkling" | "inkling2" | "inkling2_loop" => "looped layers",
+        "inkling2" | "inkling2_loop" => "looped layers",
         "qwen4exp" | "qwen4moe" => "hybrid linear attention, PLE and MTP heads",
         "qwenimage" => "it is a diffusion image model, not a text LLM",
         _ => return None,
@@ -224,6 +245,9 @@ impl MoeConfig {
         let qwen35 = arch == "qwen35" || arch == "qwen35moe";
         // Kimi-K3's router is always a sigmoid top-k with renormalised weights
         let kimi = arch == "kimi-k3";
+        // Inkling: a no-rope hybrid stack with a learned relative-position
+        // bias, short convolutions around the sub-layers and shared experts
+        let inkling = arch == "inkling";
         // DeltaNet widths, only present in the Qwen3.5/3.6 hybrid files
         let dn_v_heads = get_u(&p("ssm.time_step_rank")).unwrap_or(0);
         let dn_inner = get_u(&p("ssm.inner_size")).unwrap_or(0);
@@ -266,12 +290,14 @@ impl MoeConfig {
                 .and_then(|v| v.as_f32())
                 .unwrap_or(10_000.0),
             norm_topk: kimi
+                || inkling
                 || matches!(
                     g.get_meta(&p("expert_weights_norm"))
                         .or_else(|| g.get_meta("norm_topk_prob")),
                     Some(MetaValue::Bool(true)) | Some(MetaValue::U32(1))
                 ),
             router_sigmoid: kimi
+                || inkling
                 || g.get_meta(&p("expert_gating_func"))
                     .and_then(|v| v.as_u64())
                     .is_some_and(|v| v == 2),
@@ -287,7 +313,7 @@ impl MoeConfig {
             // Muse Spark scales its router logits by the same multiplier it
             // applies to the output logits
             router_scale: if muse { logit_scale } else { 1.0 },
-            embed_norm: muse,
+            embed_norm: muse || inkling,
             dn_k_heads: get_u(&p("ssm.group_count")).unwrap_or(0),
             dn_v_heads,
             dn_k_dim: get_u(&p("ssm.state_size")).unwrap_or(0),
@@ -313,6 +339,23 @@ impl MoeConfig {
                 (Some(a), Some(b)) => Some((a.as_f32().unwrap_or(4.0), b.as_f32().unwrap_or(4.0))),
                 _ => None,
             },
+            d_rel: get_u(&p("attention.relative_bias_dim")).unwrap_or(0),
+            rel_extent: get_u(&p("attention.relative_bias_extent")).unwrap_or(0),
+            log_floor: g
+                .get_meta(&p("log_scaling_n_floor"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(0.0),
+            log_alpha: g
+                .get_meta(&p("log_scaling_alpha"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(0.0),
+            sconv_k: get_u(&p("sconv_kernel_size")).unwrap_or(0),
+            mup: g
+                .get_meta(&p("logits_mup_width_multiplier"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1.0),
+            n_shared: get_u(&p("expert_shared_count")).unwrap_or(0),
+            inkling,
         })
     }
 }
@@ -573,6 +616,46 @@ fn add_residual(x: &mut [f32], out: &[f32], gate: Option<&(Vec<f32>, Vec<f32>)>,
     for (row, o) in x.chunks_mut(n).zip(out.chunks(n)) {
         for d in 0..n {
             row[d] = alpha[d] * row[d] + beta[d] * o[d];
+        }
+    }
+}
+
+/// Ring widths of Inkling's four short convolutions around a layer's
+/// sub-layers, as cumulative offsets into `MoeModel::conv`: keys, values,
+/// attention output, MLP output, then the total.
+fn ink_conv_offsets(layer: &Layer, n_embd: usize) -> [usize; 5] {
+    let (kvk, kvv) = layer.attn_geom.map_or((n_embd, n_embd), |a| {
+        (a.n_head_kv * a.head_dim, a.n_head_kv * a.v_head_dim)
+    });
+    let ring = |c: &Option<Vec<f32>>, w: usize| c.as_ref().map_or(0, |t| t.len().saturating_sub(w));
+    let wk = ring(&layer.k_conv, kvk);
+    let wv = ring(&layer.v_conv, kvv);
+    let wa = ring(&layer.attn_conv, n_embd);
+    let wm = ring(&layer.mlp_conv, n_embd);
+    [0, wk, wk + wv, wk + wv + wa, wk + wv + wa + wm]
+}
+
+/// A depthwise short convolution over `rows` positions of `chans` channels,
+/// each channel with its own `taps`, carrying `ring` (the last `k-1` inputs,
+/// oldest first) across calls:
+/// `out[t] = sum_j taps[j] * [ring, seq][t+j] + seq[t]`.
+fn sconv_rows(seq: &mut [f32], chans: usize, taps: &[f32], ring: &mut [f32], rows: usize) {
+    let k = taps.len() / chans;
+    let w = k - 1;
+    for ch in 0..chans {
+        let tp = &taps[ch * k..(ch + 1) * k];
+        let rg = &mut ring[ch * w..(ch + 1) * w];
+        for t in 0..rows {
+            let x = seq[t * chans + ch];
+            let mut acc = tp[w] * x;
+            for (j, &old) in rg.iter().enumerate() {
+                acc += tp[j] * old;
+            }
+            if w > 0 {
+                rg.copy_within(1..w, 0);
+                rg[w - 1] = x;
+            }
+            seq[t * chans + ch] = acc + x;
         }
     }
 }
@@ -991,6 +1074,10 @@ pub struct AttnGeom {
     pub head_dim: usize,
     pub v_head_dim: usize,
     pub v_scale: f32,
+    /// scale of the query-key dot before the softmax; 0 means the usual
+    /// `1/sqrt(head_dim)` (Inkling normalizes q and k per head and uses
+    /// `1/head_dim`)
+    pub score_scale: f32,
 }
 
 pub struct Layer {
@@ -1069,6 +1156,25 @@ pub struct Layer {
     /// (MiMo-V2); `wq`/`wk`/`wv` are the row slices of a fused qkv and the
     /// KV cache rows are sized by it
     pub attn_geom: Option<AttnGeom>,
+    /// Inkling's relative-position bias: a per-layer bank `[d_rel, ext]` of
+    /// learned logits per backward distance, mixed per head by `rel_proj`
+    pub rel_bank: Option<Vec<f32>>,
+    /// [n_head * d_rel, n_embd]
+    pub rel_proj: Option<QMat>,
+    /// Inkling's depthwise short convolutions: on the key and value
+    /// projections, on the attention output and on the MLP output
+    pub k_conv: Option<Vec<f32>>,
+    pub v_conv: Option<Vec<f32>>,
+    pub attn_conv: Option<Vec<f32>>,
+    pub mlp_conv: Option<Vec<f32>>,
+    /// scale of the dense MLP's output (`mlp.global_scale`)
+    pub dense_scale: f32,
+    /// scale of the routed and shared expert weights
+    /// (`mlp.gate.global_scale`)
+    pub router_gscale: f32,
+    /// shared experts that are normalized together with the routed ones
+    /// (Inkling)
+    pub shared_experts: Vec<Ffn>,
 }
 
 /// Latent mixture of experts: the experts read a projection of the layer
@@ -1093,6 +1199,9 @@ pub struct MoeModel {
     pub cfg: MoeConfig,
     pub token_embd: Mat,
     pub layers: Vec<Layer>,
+    /// weight of the embedding RMS-norm, when the model has one (Inkling);
+    /// `embed_norm` without it is the weightless norm (Muse Spark)
+    pub embed_norm_w: Option<Vec<f32>>,
     pub output_norm: Vec<f32>,
     pub output: QMat,
     /// KV cache per layer: (k, v), each [n_ctx, kv_dim]
@@ -1508,7 +1617,14 @@ impl MoeModel {
                 )?,
             };
             let (shared, dense) = if has_router {
-                (shexp.or(plain), None)
+                // a model with several shared experts (Inkling) splits them
+                // out instead of keeping one stacked FFN
+                let s = if cfg.n_shared > 1 {
+                    None
+                } else {
+                    shexp.or(plain)
+                };
+                (s, None)
             } else {
                 (None, plain)
             };
@@ -1535,6 +1651,61 @@ impl MoeModel {
             } else {
                 None
             };
+            // Inkling's per-layer output scale: the dense MLP's or the
+            // router's, applied to the experts' weights
+            let gscale = match optional_vec("ffn_gscale.weight")? {
+                Some(v) => v.first().copied().unwrap_or(1.0),
+                None => 1.0,
+            };
+            let (dense_scale, router_gscale) = if has_router {
+                (1.0, gscale)
+            } else {
+                (gscale, 1.0)
+            };
+            // Inkling's shared experts are normalized together with the
+            // routed ones, and the file stacks them along a third dimension:
+            // gate/up are [n_embd, n_ff, ns] and down is [n_ff, n_embd, ns].
+            let mut shared_experts = Vec::new();
+            if has_router && cfg.n_shared > 0 && g.tensor(&p("ffn_gate_shexp.weight")).is_some() {
+                let sg = load_mat(&g, &p("ffn_gate_shexp.weight"))?;
+                let su = load_mat(&g, &p("ffn_up_shexp.weight"))?;
+                let sd = load_mat(&g, &p("ffn_down_shexp.weight"))?;
+                let w = cfg.n_ff_exp;
+                if sg.rows != cfg.n_shared * w
+                    || sg.cols != cfg.n_embd
+                    || sd.rows != cfg.n_shared * cfg.n_embd
+                    || sd.cols != w
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "layer {l}: shared experts are {}x{}/{}, expected [{}, {}] \
+                             and [{}, {w}] for {} of them",
+                            sg.rows,
+                            sg.cols,
+                            sd.rows,
+                            cfg.n_shared * w,
+                            cfg.n_embd,
+                            cfg.n_shared * cfg.n_embd,
+                            cfg.n_shared
+                        ),
+                    ));
+                }
+                let rows = |m: &Mat, r0: usize, n: usize| -> QMat {
+                    let data = m.data[r0 * m.cols..(r0 + n) * m.cols]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    QMat::new(n, m.cols, GgmlType::F32, data)
+                };
+                for j in 0..cfg.n_shared {
+                    shared_experts.push(Ffn {
+                        gate: Weights::Resident(rows(&sg, j * w, w)),
+                        up: Weights::Resident(rows(&su, j * w, w)),
+                        down: Weights::Resident(rows(&sd, j * cfg.n_embd, cfg.n_embd)),
+                    });
+                }
+            }
             // a hidden layer always has an FFN; only the last of a model with
             // a Multi-Token-Prediction head (mistral-large4) can be FFN-free,
             // since that head is the only thing it carries
@@ -1559,23 +1730,32 @@ impl MoeModel {
             // MiMo-V2 is a hybrid stack whose sliding-window and full layers
             // differ in head count, kv heads, key and value width, and value
             // scale: each layer carries its own geometry, and its qkv comes
-            // as one fused `[Q|K|V]` projection.
-            let attn_geom = if cfg.arch == "mimo2" && !is_conv && !is_deltanet {
+            // as one fused `[Q|K|V]` projection. Inkling is a hybrid stack
+            // too, and scales its scores by `1/head_dim` instead of the usual
+            // `1/sqrt(head_dim)` since it normalizes q and k per head.
+            let per_layer_geom = cfg.arch == "mimo2" || cfg.arch == "inkling";
+            let attn_geom = if per_layer_geom && !is_conv && !is_deltanet {
                 let pl = |key: &str, dflt: usize| {
                     per_layer_usize(&g, &mp(key), cfg.n_layer)
                         .and_then(|v| v.get(l).copied())
                         .filter(|&v| v > 0)
                         .unwrap_or(dflt)
                 };
+                let hd_l = pl("attention.key_length", cfg.head_dim());
                 Some(AttnGeom {
                     n_head: pl("attention.head_count", cfg.n_head),
                     n_head_kv: pl("attention.head_count_kv", cfg.n_head_kv),
-                    head_dim: pl("attention.key_length", cfg.head_dim()),
+                    head_dim: hd_l,
                     v_head_dim: pl("attention.value_length", cfg.v_head_dim()),
                     v_scale: g
                         .get_meta(&mp("attention.value_scale"))
                         .and_then(|v| v.as_f32())
                         .unwrap_or(1.0),
+                    score_scale: if cfg.arch == "inkling" {
+                        1.0 / hd_l as f32
+                    } else {
+                        0.0
+                    },
                 })
             } else {
                 None
@@ -1595,11 +1775,47 @@ impl MoeModel {
             } else {
                 None
             };
+            // Inkling's learned relative-position bias covers the window on
+            // a sliding layer and the model-wide extent on a global one. The
+            // bank holds one logit per backward distance and mixing column,
+            // and `rel_proj` mixes it into one bias per head and distance.
+            let rel_ext = match windows.as_ref().and_then(|w| w.get(l).copied()) {
+                Some(w) if sliding_layer && w > 0 => w,
+                _ => cfg.rel_extent,
+            };
+            let rel_bank =
+                if cfg.d_rel > 0 && rel_ext > 0 && g.tensor(&p("attn_rel_proj.weight")).is_some() {
+                    let m = load_mat(&g, &p("attn_rel_proj.weight"))?;
+                    if m.rows != cfg.d_rel || m.cols != rel_ext {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: attn_rel_proj is {}x{}, expected [{}, {rel_ext}]",
+                                m.rows, m.cols, cfg.d_rel
+                            ),
+                        ));
+                    }
+                    Some(m.data)
+                } else {
+                    None
+                };
+            let rel_proj = match g.tensor(&p("attn_r.weight")) {
+                Some(_) => Some(load_qmat(&g, &p("attn_r.weight"))?),
+                None => None,
+            };
+            // the short convolutions around the sub-layers (Inkling)
+            let k_conv = optional_vec("shortconv_k.weight")?;
+            let v_conv = optional_vec("shortconv_v.weight")?;
+            let attn_conv = optional_vec("shortconv_attn.weight")?;
+            let mlp_conv = optional_vec("shortconv_mlp.weight")?;
             // Muse Spark's full-attention layers are NoPE (their
             // layer_rope_theta is 0), which the file expresses only through
             // the sliding pattern.
             let rotary = if cfg.arch == "muse-spark" {
                 sliding_layer
+            } else if cfg.arch == "inkling" {
+                // positions come from the learned relative bias, not rope
+                false
             } else {
                 rope_pattern
                     .as_ref()
@@ -1867,7 +2083,10 @@ impl MoeModel {
             let stub = || QMat::new(1, 1, GgmlType::F32, vec![0u8; 4]);
             let (mut wq, mut wk, wv, wo) = if mla.is_some() || is_conv || is_deltanet {
                 (stub(), stub(), stub(), stub())
-            } else if let Some(ag) = attn_geom {
+            } else if attn_geom.is_some() && g.tensor(&p("attn_qkv.weight")).is_some() {
+                // MiMo-V2 fuses q, k and v into one tensor; Inkling also has
+                // per-layer geometry but keeps them apart
+                let ag = attn_geom.unwrap();
                 let qkv = load_qmat(&g, &p("attn_qkv.weight"))?;
                 let (q, k) = (ag.n_head * ag.head_dim, ag.n_head_kv * ag.head_dim);
                 let v = ag.n_head_kv * ag.v_head_dim;
@@ -2458,6 +2677,15 @@ impl MoeModel {
                 ffn_resid: resid("ffn_resid")?,
                 latent,
                 attn_geom,
+                rel_bank,
+                rel_proj,
+                k_conv,
+                v_conv,
+                attn_conv,
+                mlp_conv,
+                dense_scale,
+                router_gscale,
+                shared_experts,
             });
         }
         // An MLA layer caches a shared latent plus the roped key instead of
@@ -2493,7 +2721,8 @@ impl MoeModel {
             .iter()
             .map(|l| match &l.shortconv {
                 Some(s) => vec![0f32; cfg.n_embd * (s.k - 1)],
-                None => Vec::new(),
+                // an Inkling layer keeps one ring per short convolution
+                None => vec![0f32; ink_conv_offsets(l, cfg.n_embd)[4]],
             })
             .collect();
         // DeltaNet layers keep a [k_dim, v_dim] state per value head plus the
@@ -2529,6 +2758,11 @@ impl MoeModel {
             token_embd,
             layers,
             output_norm: load_tensor_f32(&g, "output_norm.weight")?.1,
+            // Inkling RMS-normalizes its token embeddings with a weight
+            embed_norm_w: match g.tensor("embed_norm.weight") {
+                Some(_) => Some(load_tensor_f32(&g, "embed_norm.weight")?.1),
+                None => None,
+            },
             output,
             kv,
             cfg,
@@ -2588,10 +2822,14 @@ impl MoeModel {
             x[b * n_embd..(b + 1) * n_embd]
                 .copy_from_slice(&self.token_embd.data[t * n_embd..(t + 1) * n_embd]);
         }
-        // Muse Spark RMS-normalizes the embedding, without a weight
+        // Muse Spark RMS-normalizes the embedding, without a weight;
+        // Inkling with one (embed_norm_w)
         if self.cfg.embed_norm {
             for b in 0..batch {
-                let r = rmsnorm_plain(&x[b * n_embd..(b + 1) * n_embd], self.cfg.rms_eps);
+                let r = match &self.embed_norm_w {
+                    Some(w) => rmsnorm(&x[b * n_embd..(b + 1) * n_embd], w, self.cfg.rms_eps),
+                    None => rmsnorm_plain(&x[b * n_embd..(b + 1) * n_embd], self.cfg.rms_eps),
+                };
                 x[b * n_embd..(b + 1) * n_embd].copy_from_slice(&r);
             }
         }
@@ -2787,19 +3025,46 @@ impl MoeModel {
             }
             // this layer's attention shape: a hybrid stack (MiMo) sizes its
             // sliding-window and full layers differently
-            let (ag_nh, ag_nkv, ag_hd, ag_vd, ag_vs) = match layer.attn_geom {
-                Some(g) => (g.n_head, g.n_head_kv, g.head_dim, g.v_head_dim, g.v_scale),
-                None => (n_head, n_head_kv, hd, self.cfg.v_head_dim(), 1.0),
+            let (ag_nh, ag_nkv, ag_hd, ag_vd, ag_vs, ag_ss) = match layer.attn_geom {
+                Some(g) => (
+                    g.n_head,
+                    g.n_head_kv,
+                    g.head_dim,
+                    g.v_head_dim,
+                    g.v_scale,
+                    g.score_scale,
+                ),
+                None => (n_head, n_head_kv, hd, self.cfg.v_head_dim(), 1.0, 0.0),
             };
             let ag_kv = ag_nkv * ag_hd;
             let ag_vdim = ag_nkv * ag_vd;
             let ag_group = ag_nh / ag_nkv;
-            let ag_scale = 1.0 / (ag_hd as f32).sqrt();
+            // Inkling normalizes q and k per head, so it scales the scores by
+            // 1/head_dim instead of the usual 1/sqrt(head_dim)
+            let ag_scale = if ag_ss != 0.0 {
+                ag_ss
+            } else {
+                1.0 / (ag_hd as f32).sqrt()
+            };
             let q_head_dim = if layer.attn_gate { ag_hd * 2 } else { ag_hd };
             let q_dim = ag_nh * q_head_dim;
             layer.wq.matmul(&h, &mut q[..batch * q_dim], batch);
             layer.wk.matmul(&h, &mut k[..batch * ag_kv], batch);
             layer.wv.matmul(&h, &mut v[..batch * ag_vdim], batch);
+            // Inkling's short convolutions on the raw key and value
+            // projections, before their per-head norm
+            if layer.k_conv.is_some() || layer.v_conv.is_some() {
+                let off = ink_conv_offsets(layer, n_embd);
+                let ring = &mut self.conv[li];
+                let (rk, rest) = ring.split_at_mut(off[1]);
+                let (rv, _) = rest.split_at_mut(off[2] - off[1]);
+                if let Some(taps) = &layer.k_conv {
+                    sconv_rows(&mut k[..batch * ag_kv], ag_kv, taps, rk, batch);
+                }
+                if let Some(taps) = &layer.v_conv {
+                    sconv_rows(&mut v[..batch * ag_vdim], ag_vdim, taps, rv, batch);
+                }
+            }
             // MiMo scales the values before they are cached
             if ag_vs != 1.0 {
                 for x in v[..batch * ag_vdim].iter_mut() {
@@ -2861,6 +3126,22 @@ impl MoeModel {
             let window = layer.window;
             let sinks = layer.sinks.as_deref();
             let attn_gate = layer.attn_gate;
+            // Inkling's per-head relative-position bias: the bank is mixed by
+            // the head's row of the projection of the layer input
+            let rel_rr = match (&layer.rel_proj, &layer.rel_bank) {
+                (Some(rp), Some(_)) if self.cfg.d_rel > 0 => {
+                    let mut rr = vec![0f32; batch * rp.rows];
+                    rp.matmul(&h, &mut rr, batch);
+                    Some(rr)
+                }
+                _ => None,
+            };
+            let rel_ext = layer
+                .rel_bank
+                .as_ref()
+                .map_or(0, |b| b.len() / self.cfg.d_rel.max(1));
+            let (log_floor, log_alpha) = (self.cfg.log_floor, self.cfg.log_alpha);
+            let d_rel = self.cfg.d_rel;
             {
                 use rayon::prelude::*;
                 attn.par_chunks_mut(ag_vd).enumerate().for_each(|(i, out)| {
@@ -2873,6 +3154,34 @@ impl MoeModel {
                     // a sliding layer sees only its last `window` positions
                     let lo = window.map_or(0, |w| n_pos.saturating_sub(w));
                     let n_att = n_pos - lo;
+                    let qpos = pos0 + b;
+                    // the bank's bias per backward distance for this head
+                    let mut rl: Vec<f32> = Vec::new();
+                    if let (Some(rr), Some(bank)) = (&rel_rr, &layer.rel_bank) {
+                        let nd = n_pos.min(rel_ext);
+                        rl.resize(nd, 0.0);
+                        let r0 = (b * ag_nh + hh) * d_rel;
+                        let rv = &rr[r0..r0 + d_rel];
+                        for (e, r) in rl.iter_mut().enumerate() {
+                            let mut a = 0f32;
+                            for (d, &rv_d) in rv.iter().enumerate() {
+                                a += rv_d * bank[d * rel_ext + e];
+                            }
+                            *r = a;
+                        }
+                    }
+                    // Inkling's log-length scaling, on a global layer only:
+                    // double division and log, then an f32 multiply
+                    let tau = if window.is_none() && log_floor > 0.0 {
+                        let en = (qpos + 1) as f64 / log_floor as f64;
+                        if en > 1.0 {
+                            1.0 + log_alpha * (en.ln() as f32)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
                     // the sink occupies one extra score slot: softmax then adds
                     // exp(sink) to the denominator without a value to weight
                     let sink = sinks.map(|s| s[hh]);
@@ -2880,7 +3189,9 @@ impl MoeModel {
                     for (k, s) in scores[..n_att].iter_mut().enumerate() {
                         let tt = lo + k;
                         let kt = &kcache[tt * ag_kv + kvh * ag_hd..tt * ag_kv + (kvh + 1) * ag_hd];
-                        *s = dot(qh, kt) * ag_scale;
+                        let dist = qpos - tt;
+                        let bias = if dist < rl.len() { rl[dist] } else { 0.0 };
+                        *s = tau * (dot(qh, kt) * ag_scale + bias);
                     }
                     if let Some(s) = sink {
                         scores[n_att] = s;
@@ -2933,6 +3244,17 @@ impl MoeModel {
             }
             let mut attn_out = vec![0f32; batch * n_embd];
             layer.wo.matmul(&attn, &mut attn_out, batch);
+            // Inkling's short convolution on the attention output
+            if let Some(taps) = &layer.attn_conv {
+                let off = ink_conv_offsets(layer, n_embd);
+                sconv_rows(
+                    &mut attn_out,
+                    n_embd,
+                    taps,
+                    &mut self.conv[li][off[2]..off[3]],
+                    batch,
+                );
+            }
             post_norm(
                 &mut attn_out,
                 layer.post_attn_norm.as_ref(),
@@ -2943,7 +3265,37 @@ impl MoeModel {
             add_residual(&mut x, &attn_out, layer.attn_resid.as_ref(), n_embd);
 
             // --- FFN (dense or mixture of experts) ---
-            self.forward_ffn_layer(layer, &mut x, batch)?;
+            if let Some(taps) = &layer.mlp_conv {
+                let mut hh = vec![0f32; batch * n_embd];
+                for b in 0..batch {
+                    let hb = rmsnorm(
+                        &x[b * n_embd..(b + 1) * n_embd],
+                        &layer.ffn_norm,
+                        self.cfg.rms_eps,
+                    );
+                    hh[b * n_embd..(b + 1) * n_embd].copy_from_slice(&hb);
+                }
+                let mut ffn_out = self.ffn_body(layer, &hh, batch)?;
+                // Inkling's short convolution on the MLP output
+                let off = ink_conv_offsets(layer, n_embd);
+                sconv_rows(
+                    &mut ffn_out,
+                    n_embd,
+                    taps,
+                    &mut self.conv[li][off[3]..off[4]],
+                    batch,
+                );
+                post_norm(
+                    &mut ffn_out,
+                    layer.post_ffn_norm.as_ref(),
+                    batch,
+                    n_embd,
+                    &self.cfg,
+                );
+                add_residual(&mut x, &ffn_out, layer.ffn_resid.as_ref(), n_embd);
+            } else {
+                self.forward_ffn_layer(layer, &mut x, batch)?;
+            }
         }
 
         let mut last = x[(batch - 1) * n_embd..].to_vec();
@@ -2952,7 +3304,13 @@ impl MoeModel {
             let pref = &bres[b * stride..b * stride + nb * n_embd];
             last = res_mix(&last, pref, nb, sw, self.cfg.rms_eps);
         }
-        let h = rmsnorm(&last, &self.output_norm, self.cfg.rms_eps);
+        let mut h = rmsnorm(&last, &self.output_norm, self.cfg.rms_eps);
+        // Inkling's muP: the final width multiplier divides the hidden vector
+        if self.cfg.mup != 1.0 {
+            for v in &mut h {
+                *v /= self.cfg.mup;
+            }
+        }
         let mut logits = vec![0f32; self.output.rows];
         self.output.matvec(&h, &mut logits);
         if self.cfg.logit_scale != 1.0 {
@@ -3030,8 +3388,14 @@ impl MoeModel {
             // positions that picked it: one pass over its weights instead
             // of one per token.
             let mut groups: Vec<Vec<(usize, f32)>> = vec![Vec::new(); cfg.n_expert];
+            // Inkling puts the shared experts' gate rows after the routed
+            // ones in the router, and normalizes the top-k routed weights
+            // together with the shared ones
+            let ns = layer.shared_experts.len();
+            let et = cfg.n_expert + ns;
+            let mut shared_w = vec![0f32; batch * ns];
             for b in 0..batch {
-                let mut logits = vec![0f32; cfg.n_expert];
+                let mut logits = vec![0f32; et];
                 router.matvec(&h[b * n_embd..(b + 1) * n_embd], &mut logits);
                 if cfg.router_sigmoid {
                     // sigmoid scores pick the experts, then the top-k
@@ -3047,21 +3411,38 @@ impl MoeModel {
                 // the selection bias ranks the experts (sigmoid routers only,
                 // as upstream), while the weights stay the plain scores
                 let bias = layer.router_bias.as_ref().filter(|_| cfg.router_sigmoid);
+                // ties go to the lower index, as the reference's strict `>`
+                // scan does
                 order.sort_unstable_by(|&a, &c| {
                     let ka = logits[a] + bias.map_or(0.0, |b| b[a]);
                     let kc = logits[c] + bias.map_or(0.0, |b| b[c]);
-                    kc.total_cmp(&ka)
+                    kc.total_cmp(&ka).then(a.cmp(&c))
                 });
                 let top = &order[..cfg.n_expert_used];
-                let wsum: f32 = if cfg.norm_topk {
+                let wsum: f32 = if ns > 0 {
+                    top.iter().map(|&e| logits[e]).sum::<f32>()
+                        + logits[cfg.n_expert..].iter().sum::<f32>()
+                } else if cfg.norm_topk {
                     top.iter().map(|&e| logits[e]).sum()
                 } else {
                     1.0
                 };
+                // `expert_weights_scale` scales the routed contribution
+                // after renormalisation (mistral-large4); Inkling's gate
+                // global scale rides along with it
+                // Inkling's `expert_weights_scale` is `route_scale`, applied
+                // to the already normalised weights
+                let wscale = if cfg.inkling {
+                    layer.router_gscale / wsum
+                } else {
+                    cfg.routed_scale * layer.router_gscale / wsum
+                };
+                let rscale = if cfg.inkling { cfg.routed_scale } else { 1.0 };
                 for &e in top {
-                    // `expert_weights_scale` scales the routed contribution
-                    // after renormalisation (mistral-large4)
-                    groups[e].push((b, cfg.routed_scale * logits[e] / wsum));
+                    groups[e].push((b, rscale * wscale * logits[e]));
+                }
+                for j in 0..ns {
+                    shared_w[b * ns + j] = rscale * wscale * logits[cfg.n_expert + j];
                 }
             }
             let parts: Vec<Vec<f32>> = {
@@ -3120,6 +3501,17 @@ impl MoeModel {
                 }
                 None => ffn_out.copy_from_slice(&acc),
             }
+            // Inkling's shared experts each carry their own normalized weight
+            for (j, se) in layer.shared_experts.iter().enumerate() {
+                let mut e_out = vec![0f32; batch * n_embd];
+                se.forward_batch_act(h, &mut e_out, batch, cfg.situ)?;
+                for b in 0..batch {
+                    let w = shared_w[b * ns + j];
+                    for d in 0..n_embd {
+                        ffn_out[b * n_embd + d] += w * e_out[b * n_embd + d];
+                    }
+                }
+            }
             if let Some(shared) = &layer.shared {
                 let mut e_out = vec![0f32; batch * n_embd];
                 shared.forward_batch_act(h, &mut e_out, batch, cfg.situ)?;
@@ -3141,6 +3533,12 @@ impl MoeModel {
             }
         } else if let Some(dense) = &layer.dense {
             dense.forward_batch_act(h, &mut ffn_out, batch, cfg.situ)?;
+            // Inkling scales its dense MLP's output (mlp.global_scale)
+            if layer.dense_scale != 1.0 {
+                for v in &mut ffn_out {
+                    *v *= layer.dense_scale;
+                }
+            }
         }
         Ok(ffn_out)
     }
@@ -3672,6 +4070,14 @@ mod tests {
             gate_lb: -5.0,
             res_bs: 0,
             situ: None,
+            d_rel: 0,
+            rel_extent: 0,
+            log_floor: 0.0,
+            log_alpha: 0.0,
+            sconv_k: 0,
+            mup: 1.0,
+            n_shared: 0,
+            inkling: false,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -3749,6 +4155,15 @@ mod tests {
                         kda: None,
                         attn_sw: None,
                         mlp_sw: None,
+                        rel_bank: None,
+                        rel_proj: None,
+                        k_conv: None,
+                        v_conv: None,
+                        attn_conv: None,
+                        mlp_conv: None,
+                        dense_scale: 1.0,
+                        router_gscale: 1.0,
+                        shared_experts: Vec::new(),
                     })
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
@@ -3759,6 +4174,7 @@ mod tests {
                 conv: (0..n_layer).map(|_| Vec::new()).collect(),
                 dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
                 out_sw: None,
+                embed_norm_w: None,
                 pos: 0,
                 store: None,
             }
@@ -8349,6 +8765,7 @@ mod tests {
                 head_dim: k.head_dim,
                 v_head_dim: k.v_dim,
                 v_scale: fixture.v_scale,
+                score_scale: 0.0,
             })
         };
         let (l0, l1, l2) = (&model.layers[0], &model.layers[1], &model.layers[2]);
@@ -8371,6 +8788,674 @@ mod tests {
         assert_eq!(model.kv[0].1.len(), 16 * full.kv_heads * full.v_dim);
         assert_eq!(model.kv[1].0.len(), 16 * win.kv_heads * win.head_dim);
         assert_eq!(model.kv[1].1.len(), 16 * win.kv_heads * win.v_dim);
+
+        let want = fixture.forward(&[5, 1, 4, 2]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    // ---- Inkling ----
+
+    /// The reference short convolution: the C `sconv_apply`, scratch buffer
+    /// and all, so in-place writes cannot corrupt later positions of a batch.
+    fn sconv_ref(
+        seq: &mut [f32],
+        chans: usize,
+        k: usize,
+        taps: &[f32],
+        state: &mut [f32],
+        rows: usize,
+    ) {
+        let p = k - 1;
+        for ch in 0..chans {
+            // the raw inputs: the ring's history, then this batch
+            let mut col = vec![0f32; p + rows];
+            col[..p].copy_from_slice(&state[ch * p..(ch + 1) * p]);
+            for t in 0..rows {
+                col[p + t] = seq[t * chans + ch];
+            }
+            for t in 0..rows {
+                let mut acc = 0f32;
+                for j in 0..k {
+                    acc += taps[ch * k + j] * col[t + j];
+                }
+                // the last tap is the current input, so the residual is
+                // `col[p + t]`
+                seq[t * chans + ch] = acc + col[p + t];
+            }
+            state[ch * p..(ch + 1) * p].copy_from_slice(&col[rows..rows + p]);
+        }
+    }
+
+    type InkExpert = (Vec<f32>, Vec<f32>, Vec<f32>);
+
+    struct InkLayer {
+        sliding: bool,
+        kv: usize,
+        ext: usize,
+        moe: bool,
+        gscale: Option<f32>,
+        attn_norm: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        wo: Vec<f32>,
+        wr: Vec<f32>,
+        qn: Vec<f32>,
+        kn: Vec<f32>,
+        bank: Vec<f32>,
+        ck: Vec<f32>,
+        cv: Vec<f32>,
+        ca: Vec<f32>,
+        cm: Vec<f32>,
+        gate: Vec<f32>,
+        up: Vec<f32>,
+        down: Vec<f32>,
+        router: Vec<f32>,
+        bias: Vec<f32>,
+        shexp: Vec<InkExpert>,
+        experts: Vec<InkExpert>,
+    }
+
+    struct InkFixture {
+        n_embd: usize,
+        vocab: usize,
+        heads: usize,
+        head_dim: usize,
+        d_rel: usize,
+        rel_extent: usize,
+        window: usize,
+        conv_k: usize,
+        n_expert: usize,
+        topk: usize,
+        n_shared: usize,
+        ff_exp: usize,
+        ff_dense: usize,
+        mup: f32,
+        route_scale: f32,
+        log_floor: f32,
+        log_alpha: f32,
+        eps: f32,
+        embd: Vec<f32>,
+        emb_norm: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<InkLayer>,
+    }
+
+    impl InkFixture {
+        fn new() -> InkFixture {
+            let (n_embd, vocab) = (8, 6);
+            let (heads, head_dim) = (2, 4);
+            let (d_rel, rel_extent, window, conv_k) = (2, 4, 3, 3);
+            let (n_expert, topk, n_shared) = (3, 2, 2);
+            let (ff_exp, ff_dense) = (4, 5);
+            let (mup, route_scale) = (2.0, 2.0);
+            let (log_floor, log_alpha) = (2.0, 0.5);
+            let eps = 1e-5;
+            let mut r = Lcg(0x1c1e_0007);
+            let qdim = heads * head_dim;
+            let embd = r.vec(vocab * n_embd, 0.5);
+            let emb_norm = r.unit(n_embd);
+            let out_norm = r.unit(n_embd);
+            // (sliding, kv heads, MoE): the hybrid stack interleaves a
+            // sliding layer, a global one, then another sliding one
+            let kinds = [(true, 1, false), (false, 1, true), (true, 2, true)];
+            let mut layers = Vec::new();
+            for (li, &(sliding, kv, moe)) in kinds.iter().enumerate() {
+                let ext = if sliding {
+                    window.min(rel_extent)
+                } else {
+                    rel_extent
+                };
+                let kvdim = kv * head_dim;
+                let mut se: Vec<InkExpert> = Vec::new();
+                let mut ex: Vec<InkExpert> = Vec::new();
+                let (mut router, mut bias) = (Vec::new(), Vec::new());
+                if moe {
+                    router = r.vec((n_expert + n_shared) * n_embd, 0.5);
+                    bias = r.vec(n_expert, 0.6);
+                    for _ in 0..n_shared {
+                        se.push((
+                            r.vec(ff_exp * n_embd, 0.5),
+                            r.vec(ff_exp * n_embd, 0.5),
+                            r.vec(n_embd * ff_exp, 0.5),
+                        ));
+                    }
+                    for _ in 0..n_expert {
+                        ex.push((
+                            r.vec(ff_exp * n_embd, 0.5),
+                            r.vec(ff_exp * n_embd, 0.5),
+                            r.vec(n_embd * ff_exp, 0.5),
+                        ));
+                    }
+                }
+                let (gate, up, down) = if moe {
+                    (Vec::new(), Vec::new(), Vec::new())
+                } else {
+                    (
+                        r.vec(ff_dense * n_embd, 0.5),
+                        r.vec(ff_dense * n_embd, 0.5),
+                        r.vec(n_embd * ff_dense, 0.5),
+                    )
+                };
+                layers.push(InkLayer {
+                    sliding,
+                    kv,
+                    ext,
+                    moe,
+                    // the dense layer's global scale is `dense_scale`, a MoE
+                    // layer's is `router_gscale`; the last layer has none
+                    gscale: match li {
+                        0 => Some(1.5),
+                        1 => Some(1.25),
+                        _ => None,
+                    },
+                    attn_norm: r.unit(n_embd),
+                    ffn_norm: r.unit(n_embd),
+                    wq: r.vec(qdim * n_embd, 0.5),
+                    wk: r.vec(kvdim * n_embd, 0.5),
+                    wv: r.vec(kvdim * n_embd, 0.5),
+                    wo: r.vec(n_embd * qdim, 0.5),
+                    wr: r.vec(heads * d_rel * n_embd, 0.5),
+                    qn: r.unit(head_dim),
+                    kn: r.unit(head_dim),
+                    bank: r.vec(d_rel * ext, 0.5),
+                    ck: r.vec(kvdim * conv_k, 0.5),
+                    cv: r.vec(kvdim * conv_k, 0.5),
+                    ca: r.vec(n_embd * conv_k, 0.5),
+                    cm: r.vec(n_embd * conv_k, 0.5),
+                    gate,
+                    up,
+                    down,
+                    router,
+                    bias,
+                    shexp: se,
+                    experts: ex,
+                });
+            }
+            InkFixture {
+                n_embd,
+                vocab,
+                heads,
+                head_dim,
+                d_rel,
+                rel_extent,
+                window,
+                conv_k,
+                n_expert,
+                topk,
+                n_shared,
+                ff_exp,
+                ff_dense,
+                mup,
+                route_scale,
+                log_floor,
+                log_alpha,
+                eps,
+                embd,
+                emb_norm,
+                out_norm,
+                layers,
+            }
+        }
+
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (d, hd, nh, dr, eps) =
+                (self.n_embd, self.head_dim, self.heads, self.d_rel, self.eps);
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| {
+                    let t = t as usize;
+                    rmsnorm(&self.embd[t * d..(t + 1) * d], &self.emb_norm, eps)
+                })
+                .collect();
+            for layer in &self.layers {
+                let nkv = layer.kv;
+                let group = nh / nkv;
+                let kvdim = nkv * hd;
+                let p = self.conv_k - 1;
+                let mut sk = vec![0f32; kvdim * p];
+                let mut sv = vec![0f32; kvdim * p];
+                let mut sa = vec![0f32; d * p];
+                let mut sm = vec![0f32; d * p];
+                let mut keys: Vec<Vec<f32>> = Vec::new();
+                let mut vals: Vec<Vec<f32>> = Vec::new();
+                for (pos, xp) in x.iter_mut().enumerate() {
+                    let n_pos = pos + 1;
+                    let h = rmsnorm(xp, &layer.attn_norm, eps);
+                    let mut q = matvec(&layer.wq, &h, nh * hd);
+                    let mut k = matvec(&layer.wk, &h, kvdim);
+                    let mut v = matvec(&layer.wv, &h, kvdim);
+                    let rv = matvec(&layer.wr, &h, nh * dr);
+                    sconv_ref(&mut k, kvdim, self.conv_k, &layer.ck, &mut sk, 1);
+                    sconv_ref(&mut v, kvdim, self.conv_k, &layer.cv, &mut sv, 1);
+                    for hh in 0..nh {
+                        let n = head_rmsnorm(&q[hh * hd..(hh + 1) * hd], &layer.qn, eps);
+                        q[hh * hd..(hh + 1) * hd].copy_from_slice(&n);
+                    }
+                    for hh in 0..nkv {
+                        let n = head_rmsnorm(&k[hh * hd..(hh + 1) * hd], &layer.kn, eps);
+                        k[hh * hd..(hh + 1) * hd].copy_from_slice(&n);
+                    }
+                    keys.push(k);
+                    vals.push(v);
+                    // a sliding layer sees only its last `window` positions
+                    let lo = if layer.sliding {
+                        n_pos.saturating_sub(self.window)
+                    } else {
+                        0
+                    };
+                    // log-length scaling, on global layers only
+                    let tau = if !layer.sliding && self.log_floor > 0.0 {
+                        let en = n_pos as f64 / self.log_floor as f64;
+                        if en > 1.0 {
+                            1.0 + self.log_alpha * (en.ln() as f32)
+                        } else {
+                            1.0
+                        }
+                    } else {
+                        1.0
+                    };
+                    let mut attn = vec![0f32; nh * hd];
+                    for hh in 0..nh {
+                        let kvh = hh / group;
+                        let qh = &q[hh * hd..(hh + 1) * hd];
+                        let nd = n_pos.min(layer.ext);
+                        // the bias for each backward distance, mixed from the
+                        // bank by this head's projection row
+                        let rl: Vec<f32> = (0..nd)
+                            .map(|e| {
+                                (0..dr)
+                                    .map(|i| rv[hh * dr + i] * layer.bank[i * layer.ext + e])
+                                    .sum::<f32>()
+                            })
+                            .collect();
+                        let mut scores: Vec<f32> = (lo..n_pos)
+                            .map(|tt| {
+                                let dist = pos - tt;
+                                let bias = if dist < rl.len() { rl[dist] } else { 0.0 };
+                                tau * (dot(qh, &keys[tt][kvh * hd..(kvh + 1) * hd])
+                                    * (1.0 / hd as f32)
+                                    + bias)
+                            })
+                            .collect();
+                        softmax(&mut scores);
+                        for (i, tt) in (lo..n_pos).enumerate() {
+                            for j in 0..hd {
+                                attn[hh * hd + j] += scores[i] * vals[tt][kvh * hd + j];
+                            }
+                        }
+                    }
+                    let mut o = matvec(&layer.wo, &attn, d);
+                    sconv_ref(&mut o, d, self.conv_k, &layer.ca, &mut sa, 1);
+                    for (xi, oi) in xp.iter_mut().zip(&o) {
+                        *xi += oi;
+                    }
+                    let h2 = rmsnorm(xp, &layer.ffn_norm, eps);
+                    let mut ff = if layer.moe {
+                        let et = self.n_expert + self.n_shared;
+                        let mut logits = vec![0f32; et];
+                        for e in 0..et {
+                            logits[e] = sigmoid(dot(&layer.router[e * d..(e + 1) * d], &h2));
+                        }
+                        // the bias ranks the routed experts only, and ties go
+                        // to the lower index
+                        let rank = |i: usize| logits[i] + layer.bias[i];
+                        let mut order: Vec<usize> = (0..self.n_expert).collect();
+                        order.sort_by(|&a, &b| rank(b).total_cmp(&rank(a)).then(a.cmp(&b)));
+                        let mut sum = 0f32;
+                        for &e in &order[..self.topk] {
+                            sum += logits[e];
+                        }
+                        for j in 0..self.n_shared {
+                            sum += logits[self.n_expert + j];
+                        }
+                        let gs = layer.gscale.unwrap_or(1.0);
+                        let mut out = vec![0f32; d];
+                        let swiglu = |w: &InkExpert, h: &[f32]| {
+                            let g = matvec(&w.0, h, self.ff_exp);
+                            let u = matvec(&w.1, h, self.ff_exp);
+                            let gu: Vec<f32> =
+                                g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                            matvec(&w.2, &gu, d)
+                        };
+                        for &e in &order[..self.topk] {
+                            let w = self.route_scale * gs / sum * logits[e];
+                            for (m, v) in out.iter_mut().zip(swiglu(&layer.experts[e], &h2)) {
+                                *m += w * v;
+                            }
+                        }
+                        for j in 0..self.n_shared {
+                            let w = self.route_scale * gs / sum * logits[self.n_expert + j];
+                            for (m, v) in out.iter_mut().zip(swiglu(&layer.shexp[j], &h2)) {
+                                *m += w * v;
+                            }
+                        }
+                        out
+                    } else {
+                        let g = matvec(&layer.gate, &h2, self.ff_dense);
+                        let u = matvec(&layer.up, &h2, self.ff_dense);
+                        let gu: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
+                        let mut o = matvec(&layer.down, &gu, d);
+                        if let Some(s) = layer.gscale {
+                            for v in &mut o {
+                                *v *= s;
+                            }
+                        }
+                        o
+                    };
+                    sconv_ref(&mut ff, d, self.conv_k, &layer.cm, &mut sm, 1);
+                    for (xi, f) in xp.iter_mut().zip(&ff) {
+                        *xi += f;
+                    }
+                }
+            }
+            let h = rmsnorm(x.last().unwrap(), &self.out_norm, eps);
+            // the logits are divided by the width multiplier before the head
+            let h: Vec<f32> = h.iter().map(|v| v / self.mup).collect();
+            matvec(&self.embd, &h, self.vocab)
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            let (d, hd, nh, dr) = (self.n_embd, self.head_dim, self.heads, self.d_rel);
+            let n = self.layers.len();
+            let per_layer = |f: &dyn Fn(&InkLayer) -> MetaValue| {
+                MetaValue::Array(self.layers.iter().map(f).collect())
+            };
+            let meta: Vec<(&str, MetaValue)> = vec![
+                ("general.architecture", MetaValue::String("inkling".into())),
+                ("inkling.context_length", MetaValue::U32(16)),
+                ("inkling.embedding_length", MetaValue::U32(d as u32)),
+                ("inkling.block_count", MetaValue::U32(n as u32)),
+                (
+                    "inkling.feed_forward_length",
+                    MetaValue::U32(self.ff_dense as u32),
+                ),
+                (
+                    "inkling.expert_feed_forward_length",
+                    MetaValue::U32(self.ff_exp as u32),
+                ),
+                ("inkling.expert_count", MetaValue::U32(self.n_expert as u32)),
+                (
+                    "inkling.expert_used_count",
+                    MetaValue::U32(self.topk as u32),
+                ),
+                (
+                    "inkling.expert_shared_count",
+                    MetaValue::U32(self.n_shared as u32),
+                ),
+                (
+                    "inkling.expert_weights_scale",
+                    MetaValue::F32(self.route_scale),
+                ),
+                (
+                    "inkling.attention.head_count",
+                    per_layer(&|_| MetaValue::U32(nh as u32)),
+                ),
+                (
+                    "inkling.attention.head_count_kv",
+                    per_layer(&|l| MetaValue::U32(l.kv as u32)),
+                ),
+                (
+                    "inkling.attention.key_length",
+                    per_layer(&|_| MetaValue::U32(hd as u32)),
+                ),
+                (
+                    "inkling.attention.value_length",
+                    per_layer(&|_| MetaValue::U32(hd as u32)),
+                ),
+                (
+                    "inkling.attention.layer_norm_rms_epsilon",
+                    MetaValue::F32(self.eps),
+                ),
+                (
+                    "inkling.attention.sliding_window",
+                    per_layer(&|l| MetaValue::U32(if l.sliding { self.window as u32 } else { 0 })),
+                ),
+                (
+                    "inkling.attention.sliding_window_pattern",
+                    per_layer(&|l| MetaValue::Bool(l.sliding)),
+                ),
+                (
+                    "inkling.attention.relative_bias_dim",
+                    MetaValue::U32(dr as u32),
+                ),
+                (
+                    "inkling.attention.relative_bias_extent",
+                    MetaValue::U32(self.rel_extent as u32),
+                ),
+                (
+                    "inkling.log_scaling_n_floor",
+                    MetaValue::F32(self.log_floor),
+                ),
+                ("inkling.log_scaling_alpha", MetaValue::F32(self.log_alpha)),
+                (
+                    "inkling.sconv_kernel_size",
+                    MetaValue::U32(self.conv_k as u32),
+                ),
+                (
+                    "inkling.logits_mup_width_multiplier",
+                    MetaValue::F32(self.mup),
+                ),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..self.vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![d as u64, self.vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "embed_norm.weight".into(),
+                    vec![d as u64],
+                    self.emb_norm.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![d as u64],
+                    self.out_norm.clone(),
+                ),
+            ];
+            for (li, l) in self.layers.iter().enumerate() {
+                let p = |s: &str| format!("blk.{li}.{s}");
+                let kvdim = l.kv * hd;
+                owned.push((p("attn_norm.weight"), vec![d as u64], l.attn_norm.clone()));
+                owned.push((p("ffn_norm.weight"), vec![d as u64], l.ffn_norm.clone()));
+                owned.push((
+                    p("attn_q.weight"),
+                    vec![d as u64, (nh * hd) as u64],
+                    l.wq.clone(),
+                ));
+                owned.push((
+                    p("attn_k.weight"),
+                    vec![d as u64, kvdim as u64],
+                    l.wk.clone(),
+                ));
+                owned.push((
+                    p("attn_v.weight"),
+                    vec![d as u64, kvdim as u64],
+                    l.wv.clone(),
+                ));
+                owned.push((
+                    p("attn_output.weight"),
+                    vec![(nh * hd) as u64, d as u64],
+                    l.wo.clone(),
+                ));
+                owned.push((
+                    p("attn_r.weight"),
+                    vec![d as u64, (nh * dr) as u64],
+                    l.wr.clone(),
+                ));
+                owned.push((
+                    p("attn_rel_proj.weight"),
+                    vec![l.ext as u64, dr as u64],
+                    l.bank.clone(),
+                ));
+                owned.push((p("attn_q_norm.weight"), vec![hd as u64], l.qn.clone()));
+                owned.push((p("attn_k_norm.weight"), vec![hd as u64], l.kn.clone()));
+                owned.push((
+                    p("shortconv_k.weight"),
+                    vec![(kvdim * self.conv_k) as u64],
+                    l.ck.clone(),
+                ));
+                owned.push((
+                    p("shortconv_v.weight"),
+                    vec![(kvdim * self.conv_k) as u64],
+                    l.cv.clone(),
+                ));
+                owned.push((
+                    p("shortconv_attn.weight"),
+                    vec![(d * self.conv_k) as u64],
+                    l.ca.clone(),
+                ));
+                owned.push((
+                    p("shortconv_mlp.weight"),
+                    vec![(d * self.conv_k) as u64],
+                    l.cm.clone(),
+                ));
+                if let Some(gs) = l.gscale {
+                    owned.push((p("ffn_gscale.weight"), vec![1], vec![gs]));
+                }
+                if l.moe {
+                    let (ns, w) = (self.n_shared, self.ff_exp);
+                    owned.push((
+                        p("ffn_gate_inp.weight"),
+                        vec![d as u64, (self.n_expert + ns) as u64],
+                        l.router.clone(),
+                    ));
+                    owned.push((
+                        p("exp_probs_b.bias"),
+                        vec![self.n_expert as u64],
+                        l.bias.clone(),
+                    ));
+                    let (mut eg, mut eu, mut ed) = (Vec::new(), Vec::new(), Vec::new());
+                    for (g, u, dn) in &l.experts {
+                        eg.extend_from_slice(g);
+                        eu.extend_from_slice(u);
+                        ed.extend_from_slice(dn);
+                    }
+                    let ne = self.n_expert as u64;
+                    owned.push((p("ffn_gate_exps.weight"), vec![d as u64, w as u64, ne], eg));
+                    owned.push((p("ffn_up_exps.weight"), vec![d as u64, w as u64, ne], eu));
+                    owned.push((p("ffn_down_exps.weight"), vec![w as u64, d as u64, ne], ed));
+                    let (mut sg, mut su, mut sd) = (Vec::new(), Vec::new(), Vec::new());
+                    for (g, u, dn) in &l.shexp {
+                        sg.extend_from_slice(g);
+                        su.extend_from_slice(u);
+                        sd.extend_from_slice(dn);
+                    }
+                    owned.push((
+                        p("ffn_gate_shexp.weight"),
+                        vec![d as u64, (ns * w) as u64],
+                        sg,
+                    ));
+                    owned.push((
+                        p("ffn_up_shexp.weight"),
+                        vec![d as u64, (ns * w) as u64],
+                        su,
+                    ));
+                    owned.push((
+                        p("ffn_down_shexp.weight"),
+                        vec![w as u64, (ns * d) as u64],
+                        sd,
+                    ));
+                } else {
+                    owned.push((
+                        p("ffn_gate.weight"),
+                        vec![d as u64, self.ff_dense as u64],
+                        l.gate.clone(),
+                    ));
+                    owned.push((
+                        p("ffn_up.weight"),
+                        vec![d as u64, self.ff_dense as u64],
+                        l.up.clone(),
+                    ));
+                    owned.push((
+                        p("ffn_down.weight"),
+                        vec![self.ff_dense as u64, d as u64],
+                        l.down.clone(),
+                    ));
+                }
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, dims, v)| (n.as_str(), dims.clone(), v.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    #[test]
+    fn inkling_gguf_matches_a_reference_forward() {
+        let fixture = InkFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-inkling-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[5, 1, 4, 2])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+        let cfg = &model.cfg;
+
+        assert_eq!(cfg.arch, "inkling");
+        assert!(cfg.inkling && cfg.router_sigmoid && cfg.norm_topk && cfg.embed_norm);
+        assert!(cfg.is_moe());
+        assert_eq!(cfg.d_rel, fixture.d_rel);
+        assert_eq!(cfg.rel_extent, fixture.rel_extent);
+        assert_eq!(cfg.sconv_k, fixture.conv_k);
+        assert_eq!(cfg.mup, fixture.mup);
+        assert_eq!(cfg.n_shared, fixture.n_shared);
+        assert_eq!(cfg.routed_scale, fixture.route_scale);
+        assert_eq!(cfg.log_floor, fixture.log_floor);
+
+        let (l0, l1, l2) = (&model.layers[0], &model.layers[1], &model.layers[2]);
+        // interleaved sliding and global layers, and no rope anywhere
+        assert_eq!(l0.window, Some(fixture.window));
+        assert_eq!(l1.window, None);
+        assert_eq!(l2.window, Some(fixture.window));
+        assert!(l0.rope.is_none() && l1.rope.is_none() && l2.rope.is_none());
+        // the score scale is 1/head_dim, not 1/sqrt(head_dim)
+        assert_eq!(
+            l0.attn_geom.unwrap().score_scale,
+            1.0 / fixture.head_dim as f32
+        );
+        // the bias bank covers the window on sliding layers and the whole
+        // extent on global ones
+        assert_eq!(
+            l0.rel_bank.as_ref().unwrap().len(),
+            fixture.d_rel * fixture.window
+        );
+        assert_eq!(
+            l1.rel_bank.as_ref().unwrap().len(),
+            fixture.d_rel * fixture.rel_extent
+        );
+        assert_eq!(
+            l2.rel_bank.as_ref().unwrap().len(),
+            fixture.d_rel * fixture.window
+        );
+        assert!(l0.rel_proj.is_some() && l0.k_conv.is_some() && l0.attn_conv.is_some());
+        assert!(l0.dense.is_some() && l0.router.is_none());
+        assert!(l1.router.is_some() && l2.router.is_some());
+        assert_eq!(l1.shared_experts.len(), fixture.n_shared);
+        // each layer's KV cache is as wide as its own kv heads
+        assert_eq!(model.kv[0].0.len(), 16 * fixture.head_dim);
+        assert_eq!(model.kv[1].0.len(), 16 * fixture.head_dim);
+        assert_eq!(model.kv[2].0.len(), 16 * 2 * fixture.head_dim);
 
         let want = fixture.forward(&[5, 1, 4, 2]);
         assert_eq!(logits.len(), want.len());
