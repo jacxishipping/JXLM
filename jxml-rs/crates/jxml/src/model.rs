@@ -112,6 +112,36 @@ pub struct MoeConfig {
     /// ones in the router, and every weight (routed and shared) is
     /// renormalised together, including `expert_weights_scale`
     pub inkling: bool,
+    /// Inkling-2 (`inkling2`, `inkling2_loop`): Inkling's stack with block
+    /// attention residuals, L2-clipped q/k instead of RMSNorm, a sink logit
+    /// and a loop that reruns a middle band of layers from its own input
+    pub inkling2: bool,
+    /// The loop's passes over weight layers `loop_start..loop_end`
+    /// (`num_loops` / `loop.count`); 1 without a loop
+    pub loop_passes: usize,
+    pub loop_start: usize,
+    pub loop_end: usize,
+    /// Rank of the loop's per-site message gates (`loop.gate_rank`)
+    pub loop_rank: usize,
+    /// Layers as they run: `n_layer + (loop_passes - 1) * (loop_end - loop_start)`.
+    /// Every state layer keeps its own KV cache and convolution state.
+    pub n_state: usize,
+    /// The file's per-layer arrays run in application order, the loop's
+    /// passes one after the other (`inkling2`, whose `block_count` counts
+    /// the passes), rather than in the checkpoint's layer order
+    pub app_order: bool,
+    /// L2 clip thresholds of the query/key rows and of the per-head
+    /// relative-bias vector (`qk_clip_threshold`, `rel_clip_threshold`)
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    /// Layers per block of Inkling-2's attention residuals
+    /// (`attn_res.block_size`): at a block's first layer the stream restarts
+    /// from the attention output and the block keeps its input
+    pub res_block: usize,
+    /// Inkling-2's expert softcaps `(gate, up)` (`mlp_gate_softcap`,
+    /// `mlp_up_softcap`), which replace SwiGLU
+    pub gate_cap: f32,
+    pub up_cap: f32,
     /// GLM-5.3's mHC: residual streams carried through every sub-layer, each
     /// site mixing them with a learned map (`hc_mult`)
     pub hc_mult: usize,
@@ -147,6 +177,8 @@ const SUPPORTED_ARCHS: &[&str] = &[
     "glm5-next",
     "flint",
     "inkling",
+    "inkling2",
+    "inkling2_loop",
     "kimi-k3",
     "lfm3",
     "mimo2",
@@ -165,7 +197,6 @@ const SUPPORTED_ARCHS: &[&str] = &[
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
         "deepseek4" | "deepseek41" => "MLA attention with a sparse indexer",
-        "inkling2" | "inkling2_loop" => "looped layers",
         "qwen4exp" | "qwen4moe" => "hybrid linear attention, PLE and MTP heads",
         "qwenimage" => "it is a diffusion image model, not a text LLM",
         _ => return None,
@@ -206,6 +237,46 @@ impl MoeConfig {
                 RopeLayout::HalfSplit
             }
             _ => RopeLayout::Interleaved,
+        }
+    }
+
+    /// The checkpoint layer state layer `v` runs: past `n_layer` the loop's
+    /// layers repeat in order (colibri's `ink_wl`).
+    pub fn weight_layer(&self, v: usize) -> usize {
+        if v < self.n_layer || self.loop_passes <= 1 {
+            v.min(self.n_layer.saturating_sub(1))
+        } else {
+            self.loop_start + (v - self.n_layer) % (self.loop_end - self.loop_start)
+        }
+    }
+
+    /// The state layer weight layer `layer` runs on in pass `pass`
+    /// (colibri's `ink_sl`).
+    pub fn state_layer(&self, pass: usize, layer: usize) -> usize {
+        if pass == 0 || self.loop_passes <= 1 {
+            layer
+        } else {
+            self.n_layer + (pass - 1) * (self.loop_end - self.loop_start) + (layer - self.loop_start)
+        }
+    }
+
+    /// Index of checkpoint layer `l` in a per-layer array written in
+    /// application order.
+    pub fn app_index(&self, l: usize) -> usize {
+        if self.app_order && self.loop_passes > 1 && l >= self.loop_end {
+            l + (self.loop_passes - 1) * (self.loop_end - self.loop_start)
+        } else {
+            l
+        }
+    }
+
+    /// Entry `l` of a per-layer array that may run in application order
+    /// (length `n_state`) or in checkpoint order (length `n_layer`).
+    pub fn per_layer_at<T: Copy>(&self, arr: &[T], l: usize) -> Option<T> {
+        if arr.len() > self.n_layer {
+            arr.get(self.app_index(l)).copied()
+        } else {
+            arr.get(l).copied()
         }
     }
 
@@ -253,6 +324,75 @@ impl MoeConfig {
             ));
         }
         let p = |k: &str| format!("{arch}.{k}");
+        let meta_u = |k: &str| {
+            g.get_meta(&p(k))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+        };
+        // a number the writer may have stored as a float or an integer
+        let meta_f = |k: &str| {
+            g.get_meta(&p(k))
+                .and_then(|v| v.as_f32().or_else(|| v.as_u64().map(|u| u as f32)))
+        };
+        // Inkling-2 shipped two generations of metadata names; the loop's
+        // keys differ between the two GGUF layouts too
+        let first_u = |keys: &[&str]| keys.iter().find_map(|k| meta_u(k));
+        let first_f = |keys: &[&str]| keys.iter().find_map(|k| meta_f(k));
+        // Inkling: a no-rope hybrid stack with a learned relative-position
+        // bias, short convolutions around the sub-layers and shared experts
+        let inkling2 = arch == "inkling2" || arch == "inkling2_loop";
+        let inkling = arch == "inkling" || inkling2;
+        // `block_count` counts the layers as they run in the `inkling2`
+        // layout and the checkpoint's layers in the `inkling2_loop` one;
+        // the loop's passes repeat `loop_start..loop_end`
+        let blocks = get_u(&p("block_count"))?;
+        let loop_passes = if inkling2 {
+            first_u(&["num_loops", "loop.count"]).unwrap_or(1)
+        } else {
+            1
+        };
+        let (loop_start, loop_end) = if inkling2 && loop_passes > 1 {
+            (
+                first_u(&["loop.core_start", "loop.start"]).unwrap_or(0),
+                first_u(&["loop.core_end", "loop.end"]).unwrap_or(0),
+            )
+        } else {
+            (0, 0)
+        };
+        let loop_rank = if inkling2 && loop_passes > 1 {
+            first_u(&["loop.gate_rank"]).unwrap_or(0)
+        } else {
+            0
+        };
+        let loop_extra = if loop_passes > 1 {
+            (loop_passes - 1) * (loop_end - loop_start)
+        } else {
+            0
+        };
+        let (n_layer, n_state) = if !inkling2 {
+            (blocks, blocks)
+        } else if arch == "inkling2" {
+            (blocks.saturating_sub(loop_extra), blocks)
+        } else {
+            (blocks, blocks + loop_extra)
+        };
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+        if n_layer == 0 || n_state < n_layer {
+            return Err(bad(format!(
+                "Inkling-2: block_count {blocks} with {loop_passes} passes over {loop_start}..{loop_end}"
+            )));
+        }
+        if loop_passes > 1
+            && (!(1..=16).contains(&loop_passes)
+                || loop_start == 0
+                || loop_start >= loop_end
+                || loop_end > n_layer
+                || !(1..=4096).contains(&loop_rank))
+        {
+            return Err(bad(format!(
+                "Inkling-2 loop: {loop_passes} passes over layers {loop_start}..{loop_end} of {n_layer}, gate rank {loop_rank}"
+            )));
+        }
         let n_embd = get_u(&p("embedding_length"))?;
         let n_head = get_um(&p("attention.head_count"))?;
         let n_expert = get_u(&p("expert_count")).unwrap_or(0);
@@ -269,9 +409,6 @@ impl MoeConfig {
         let qwen35 = arch == "qwen35" || arch == "qwen35moe";
         // Kimi-K3's router is always a sigmoid top-k with renormalised weights
         let kimi = arch == "kimi-k3";
-        // Inkling: a no-rope hybrid stack with a learned relative-position
-        // bias, short convolutions around the sub-layers and shared experts
-        let inkling = arch == "inkling";
         // GLM-5.3: mHC residual streams, KDA and MLA layers, a sparse indexer
         let glm53 = arch == "glm5-next";
         // DeltaNet widths, only present in the Qwen3.5/3.6 hybrid files
@@ -280,7 +417,7 @@ impl MoeConfig {
         Ok(Self {
             arch: arch.clone(),
             n_embd,
-            n_layer: get_u(&p("block_count"))?,
+            n_layer,
             n_head,
             // LFM3 stores one kv-head count per layer, 0 on its convolution
             // layers; every attention layer shares the same count
@@ -359,31 +496,54 @@ impl MoeConfig {
                 .get_meta(&p("linear_attn.gate_lower_bound"))
                 .and_then(|v| v.as_f32())
                 .unwrap_or(-5.0),
-            res_bs: get_u(&p("attn_res_block_size")).unwrap_or(0),
+            res_bs: first_u(&["attn_res_block_size", "attn_res.block_size"]).unwrap_or(0),
             situ: match (
-                g.get_meta(&p("activation_situ_beta")),
-                g.get_meta(&p("activation_situ_linear_beta")),
+                first_f(&["activation_situ_beta", "mlp_gate_softcap"]),
+                first_f(&["activation_situ_linear_beta", "mlp_up_softcap"]),
             ) {
-                (Some(a), Some(b)) => Some((a.as_f32().unwrap_or(4.0), b.as_f32().unwrap_or(4.0))),
+                (Some(a), Some(b)) => Some((a, b)),
                 _ => None,
             },
-            d_rel: get_u(&p("attention.relative_bias_dim")).unwrap_or(0),
-            rel_extent: get_u(&p("attention.relative_bias_extent")).unwrap_or(0),
-            log_floor: g
-                .get_meta(&p("log_scaling_n_floor"))
-                .and_then(|v| v.as_f32())
+            d_rel: first_u(&[
+                "attention.relative_bias_dim",
+                "d_rel",
+                "attention.relative_length",
+            ])
+            .unwrap_or(0),
+            rel_extent: first_u(&[
+                "attention.relative_bias_extent",
+                "rel_extent",
+                "attention.relative_extent",
+            ])
+            .unwrap_or(0),
+            log_floor: first_f(&["log_scaling_n_floor", "attention.log_scale_floor"])
                 .unwrap_or(0.0),
-            log_alpha: g
-                .get_meta(&p("log_scaling_alpha"))
-                .and_then(|v| v.as_f32())
+            log_alpha: first_f(&["log_scaling_alpha", "attention.log_scale_alpha"])
                 .unwrap_or(0.0),
-            sconv_k: get_u(&p("sconv_kernel_size")).unwrap_or(0),
+            sconv_k: first_u(&[
+                "sconv_kernel_size",
+                "shortconv_kernel",
+                "shortconv.l_cache",
+            ])
+            .unwrap_or(0),
             mup: g
                 .get_meta(&p("logits_mup_width_multiplier"))
                 .and_then(|v| v.as_f32())
                 .unwrap_or(1.0),
             n_shared: get_u(&p("expert_shared_count")).unwrap_or(0),
             inkling,
+            inkling2,
+            loop_passes,
+            loop_start,
+            loop_end,
+            loop_rank,
+            n_state,
+            app_order: arch == "inkling2",
+            qk_clip: first_f(&["qk_clip_threshold", "attention.qk_clip"]).unwrap_or(0.0),
+            rel_clip: first_f(&["rel_clip_threshold", "attention.relative_clip"]).unwrap_or(0.0),
+            res_block: first_u(&["n_layers_per_attn_res_block", "attn_res.block_size"]).unwrap_or(1),
+            gate_cap: first_f(&["mlp_gate_softcap", "activation.situ_beta"]).unwrap_or(4.0),
+            up_cap: first_f(&["mlp_up_softcap", "activation.situ_linear_beta"]).unwrap_or(25.0),
             hc_mult: get_u(&p("hc_mult")).unwrap_or(1),
             hc_iters: get_u(&p("hc_iters")).unwrap_or(0),
             hc_eps: g
@@ -704,6 +864,66 @@ fn sconv_rows(seq: &mut [f32], chans: usize, taps: &[f32], ring: &mut [f32], row
             }
             seq[t * chans + ch] = acc + x;
         }
+    }
+}
+
+/// A weightless RMS-norm row (`x / rms(x)`), Inkling-2's normalization of the
+/// values and of the block states a residual mix reads.
+pub fn ink2_unorm(x: &[f32], eps: f32) -> Vec<f32> {
+    rmsnorm_plain(x, eps)
+}
+
+/// Inkling-2's L2 clip of one vector: scale it elementwise by `scale` (when
+/// given), then shrink it to an L2 norm of at most `thr`.
+pub fn ink2_l2clip(x: &mut [f32], scale: Option<&[f32]>, thr: f32) {
+    if let Some(s) = scale {
+        for (v, &g) in x.iter_mut().zip(s) {
+            *v *= g;
+        }
+    }
+    let ss: f32 = x.iter().map(|v| v * v).sum();
+    let f = thr / (ss.sqrt() + 1e-6);
+    if f < 1.0 {
+        for v in x.iter_mut() {
+            *v *= f;
+        }
+    }
+}
+
+/// A global layer's dynamic key/value convolution over `rows` positions of
+/// `chans` channels, `hd` channels per KV head:
+/// `out[t] = (sum_lag col[t-lag] * (stat[lag][ch] + dyn[t][h*K + lag]) + col[t]) / sqrt(2K+1)`,
+/// `stat` in convolution order `[K, chans]`, `dyn` `[rows, chans/hd * K]` and
+/// `ring` the last `K-1` inputs per channel, oldest first.
+pub fn dsconv_rows(
+    seq: &mut [f32],
+    chans: usize,
+    hd: usize,
+    stat: &[f32],
+    dyn_w: &[f32],
+    ring: &mut [f32],
+    rows: usize,
+    k: usize,
+) {
+    let p = k - 1;
+    let sc = ((2 * k + 1) as f32).sqrt();
+    let kv = chans / hd;
+    let mut col = vec![0f32; p + rows];
+    for ch in 0..chans {
+        let h = ch / hd;
+        col[..p].copy_from_slice(&ring[ch * p..(ch + 1) * p]);
+        for t in 0..rows {
+            col[p + t] = seq[t * chans + ch];
+        }
+        for t in 0..rows {
+            let dw = &dyn_w[t * kv * k + h * k..t * kv * k + (h + 1) * k];
+            let mut acc = 0f32;
+            for lag in 0..k {
+                acc += col[p + t - lag] * (stat[lag * chans + ch] + dw[lag]);
+            }
+            seq[t * chans + ch] = (acc + col[p + t]) / sc;
+        }
+        ring[ch * p..(ch + 1) * p].copy_from_slice(&col[rows..rows + p]);
     }
 }
 
@@ -1286,6 +1506,34 @@ pub struct Layer {
     pub hc_ffn: Option<HcMix>,
     /// GLM-5.3's sparse indexer, on the full-attention layers
     pub indexer: Option<GlmIndexer>,
+    /// Inkling-2's per-head sink logit: [n_head, n_embd] projection of the
+    /// layer input, an extra softmax slot with no value
+    pub sink_proj: Option<QMat>,
+    /// Inkling-2's L2 clip thresholds: [n_head, head_dim] of the queries and
+    /// [n_head, d_rel] of the relative-bias mix (a threshold of 0 leaves the
+    /// row unclipped)
+    pub q_clip: Vec<f32>,
+    pub r_clip: Vec<f32>,
+    /// Inkling-2's attention output gate: [n_head*head_dim, n_embd], applied
+    /// as `sigmoid(gate)` (a separate tensor from the query)
+    pub gate_proj: Option<QMat>,
+    /// Inkling-2's input norms of q, k and v, on the global layers only
+    pub q_in_norm: Option<Vec<f32>>,
+    pub k_in_norm: Option<Vec<f32>>,
+    pub v_in_norm: Option<Vec<f32>>,
+    /// Inkling-2's block attention residuals: the queries that mix the
+    /// finished blocks into the attention input ([nq*n_embd], nq = 1 on a
+    /// local layer and 3 on a global one) and into the MLP input ([n_embd])
+    pub attn_res_q: Option<Vec<f32>>,
+    pub mlp_res_q: Option<Vec<f32>>,
+    /// Inkling-2's dynamic K/V short convolutions: [n_head_kv*k, n_embd]
+    /// projections of the layer input that add per-position taps to the
+    /// static ones on the global layers
+    pub k_dyn: Option<QMat>,
+    pub v_dyn: Option<QMat>,
+    /// Inkling-2's loop controllers, per site (attention, k, v, MLP):
+    /// down [rank, 2*n_embd], forget [n_embd, rank] and gain [n_embd, rank]
+    pub loop_ctrl: Vec<(QMat, QMat, QMat)>,
 }
 
 /// Latent mixture of experts: the experts read a projection of the layer
@@ -1332,6 +1580,9 @@ pub struct MoeModel {
     pub index_state: Vec<(Vec<f32>, Vec<f32>)>,
     /// AttnRes score vector of the output block (Kimi-K3)
     pub out_sw: Option<Vec<f32>>,
+    /// Inkling-2's cross-pass message queries of the loop layers,
+    /// [n_loop_layers * 4 * n_embd] in site order (q, k, v, MLP) per layer
+    pub loop_msg_q: Vec<f32>,
     /// expert streaming store, when expert weights are not resident
     pub store: Option<Arc<ExpertStore>>,
 }
@@ -1849,11 +2100,11 @@ impl MoeModel {
             // as one fused `[Q|K|V]` projection. Inkling is a hybrid stack
             // too, and scales its scores by `1/head_dim` instead of the usual
             // `1/sqrt(head_dim)` since it normalizes q and k per head.
-            let per_layer_geom = cfg.arch == "mimo2" || cfg.arch == "inkling";
+            let per_layer_geom = cfg.arch == "mimo2" || cfg.inkling;
             let attn_geom = if per_layer_geom && !is_conv && !is_deltanet {
                 let pl = |key: &str, dflt: usize| {
                     per_layer_usize(&g, &mp(key), cfg.n_layer)
-                        .and_then(|v| v.get(l).copied())
+                        .and_then(|v| cfg.per_layer_at(&v, l))
                         .filter(|&v| v > 0)
                         .unwrap_or(dflt)
                 };
@@ -1881,13 +2132,11 @@ impl MoeModel {
             // Per-layer attention variants.
             let sliding_layer = sliding
                 .as_ref()
-                .and_then(|s| s.get(l).copied())
+                .and_then(|s| cfg.per_layer_at(s, l))
                 .unwrap_or(windows.is_some());
+            let window_at = windows.as_ref().and_then(|w| cfg.per_layer_at(w, l));
             let window = if sliding_layer {
-                windows
-                    .as_ref()
-                    .and_then(|w| w.get(l).copied())
-                    .filter(|&w| w > 0)
+                window_at.filter(|&w| w > 0)
             } else {
                 None
             };
@@ -1895,7 +2144,7 @@ impl MoeModel {
             // a sliding layer and the model-wide extent on a global one. The
             // bank holds one logit per backward distance and mixing column,
             // and `rel_proj` mixes it into one bias per head and distance.
-            let rel_ext = match windows.as_ref().and_then(|w| w.get(l).copied()) {
+            let rel_ext = match window_at {
                 Some(w) if sliding_layer && w > 0 => w,
                 _ => cfg.rel_extent,
             };
@@ -1915,33 +2164,80 @@ impl MoeModel {
                 } else {
                     None
                 };
-            let rel_proj = match g.tensor(&p("attn_r.weight")) {
-                Some(_) => Some(load_qmat(&g, &p("attn_r.weight"))?),
-                None => None,
+            let rel_proj = if g.tensor(&p("attn_r.weight")).is_some() {
+                Some(load_qmat(&g, &p("attn_r.weight"))?)
+            } else if g.tensor(&p("attn_rel.weight")).is_some() {
+                Some(load_qmat(&g, &p("attn_rel.weight"))?)
+            } else {
+                None
             };
             // the short convolutions around the sub-layers (Inkling)
             let k_conv = optional_vec("shortconv_k.weight")?;
             let v_conv = optional_vec("shortconv_v.weight")?;
             let attn_conv = optional_vec("shortconv_attn.weight")?;
             let mlp_conv = optional_vec("shortconv_mlp.weight")?;
+            // Inkling-2's extras: input norms (global layers), the dynamic
+            // key/value taps of a global layer's convolutions, the L2 clip
+            // scales, the per-token sink projection, and the block-residual
+            // queries of the attention and the MLP.
+            let q_in_norm = optional_vec("attn_q_in_norm.weight")?
+                .or(optional_vec("attn_q_inp_norm.weight")?);
+            let k_in_norm = optional_vec("attn_k_in_norm.weight")?
+                .or(optional_vec("attn_k_inp_norm.weight")?);
+            let v_in_norm = optional_vec("attn_v_in_norm.weight")?
+                .or(optional_vec("attn_v_inp_norm.weight")?);
+            let opt_qmat = |name: &str| -> io::Result<Option<QMat>> {
+                if g.tensor(&p(name)).is_some() {
+                    Ok(Some(load_qmat(&g, &p(name))?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let sink_proj = opt_qmat("attn_sink_proj.weight")?;
+            let q_clip = optional_vec("attn_q_clip.weight")?.unwrap_or_default();
+            let r_clip = match optional_vec("attn_r_clip.weight")? {
+                Some(w) => w,
+                None => optional_vec("attn_rel_clip.weight")?.unwrap_or_default(),
+            };
+            let k_dyn = match opt_qmat("attn_k_conv_proj.weight")? {
+                Some(w) => Some(w),
+                None => opt_qmat("shortconv_k_dyn.weight")?,
+            };
+            let v_dyn = match opt_qmat("attn_v_conv_proj.weight")? {
+                Some(w) => Some(w),
+                None => opt_qmat("shortconv_v_dyn.weight")?,
+            };
+            let attn_res_q = match optional_vec("attn_res_query.weight")? {
+                Some(q) => Some(q),
+                None => optional_vec("attn_res_score.weight")?,
+            };
+            let mlp_res_q = match optional_vec("ffn_res_query.weight")? {
+                Some(q) => Some(q),
+                None => optional_vec("ffn_res_score.weight")?,
+            };
+            let gate_proj = if cfg.inkling2 {
+                opt_qmat("attn_gate.weight")?
+            } else {
+                None
+            };
             // Muse Spark's full-attention layers are NoPE (their
             // layer_rope_theta is 0), which the file expresses only through
             // the sliding pattern.
             let rotary = if cfg.arch == "muse-spark" {
                 sliding_layer
-            } else if cfg.arch == "inkling" || cfg.glm53 {
+            } else if cfg.inkling || cfg.glm53 {
                 // positions come from the learned relative bias (Inkling) or
                 // from nothing at all: GLM-5.3 is NoPE
                 false
             } else {
                 rope_pattern
                     .as_ref()
-                    .and_then(|r| r.get(l).copied())
+                    .and_then(|r| cfg.per_layer_at(r, l))
                     .unwrap_or(true)
             };
             let rope_dim = rope_dims
                 .as_ref()
-                .and_then(|d| d.get(l).copied())
+                .and_then(|d| cfg.per_layer_at(d, l))
                 .unwrap_or(head_dim_l)
                 .min(head_dim_l)
                 & !1;
@@ -1958,7 +2254,7 @@ impl MoeModel {
             // another layer's latent has no kv_a of its own but is still MLA.
             let kv_src = kv_source_map
                 .as_ref()
-                .and_then(|m| m.get(l).copied())
+                .and_then(|m| cfg.per_layer_at(m, l))
                 .filter(|&s| s != l);
             if let Some(s) = kv_src {
                 if s >= l {
@@ -2656,6 +2952,7 @@ impl MoeModel {
             let head_gate = if is_conv
                 || is_deltanet
                 || mla.is_some()
+                || cfg.inkling2
                 || g.tensor(&p("attn_gate.weight")).is_none()
             {
                 None
@@ -2845,6 +3142,18 @@ impl MoeModel {
                 v_conv,
                 attn_conv,
                 mlp_conv,
+                sink_proj,
+                q_clip,
+                r_clip,
+                gate_proj,
+                q_in_norm,
+                k_in_norm,
+                v_in_norm,
+                attn_res_q,
+                mlp_res_q,
+                k_dyn,
+                v_dyn,
+                loop_ctrl: Vec::new(),
                 dense_scale,
                 router_gscale,
                 shared_experts,
@@ -2853,66 +3162,78 @@ impl MoeModel {
                 indexer,
             });
         }
+        // A looped model runs some layers several times, each pass with its
+        // own caches: state layer `v` has the shape of weight layer
+        // `weight_layer(v)`.
+        let n_state = if cfg.inkling2 {
+            cfg.n_state
+        } else {
+            layers.len()
+        };
+        let wl = |v: usize| cfg.weight_layer(v).min(layers.len().saturating_sub(1));
         // An MLA layer caches a shared latent plus the roped key instead of
         // per-head keys and values, so each layer is sized on its own.
-        let kv = layers
-            .iter()
-            .map(|l| match &l.mla {
-                Some(m) => (
-                    vec![0f32; cfg.n_ctx * m.kv_lora],
-                    vec![0f32; cfg.n_ctx * m.qk_rope],
-                ),
-                // a convolution layer keeps a short ring per channel instead
-                // of a KV cache
-                None if l.shortconv.is_some() => (Vec::new(), Vec::new()),
-                // so does a DeltaNet or KDA layer, whose recurrent state
-                // lives in `dn_rec`
-                None if l.deltanet.is_some() || l.kda.is_some() => (Vec::new(), Vec::new()),
-                None => {
-                    // a hybrid layer may keep narrower keys or values than
-                    // the model-wide geometry (MiMo)
-                    let (kdim, vdim) = l.attn_geom.map_or(
-                        (
-                            cfg.n_head_kv * cfg.head_dim(),
-                            cfg.n_head_kv * cfg.head_dim(),
-                        ),
-                        |a| (a.n_head_kv * a.head_dim, a.n_head_kv * a.v_head_dim),
-                    );
-                    (vec![0f32; cfg.n_ctx * kdim], vec![0f32; cfg.n_ctx * vdim])
+        let kv: Vec<(Vec<f32>, Vec<f32>)> = (0..n_state)
+            .map(|v| {
+                let l = &layers[wl(v)];
+                match &l.mla {
+                    Some(m) => (
+                        vec![0f32; cfg.n_ctx * m.kv_lora],
+                        vec![0f32; cfg.n_ctx * m.qk_rope],
+                    ),
+                    // a convolution layer keeps a short ring per channel
+                    // instead of a KV cache
+                    None if l.shortconv.is_some() => (Vec::new(), Vec::new()),
+                    // so does a DeltaNet or KDA layer, whose recurrent state
+                    // lives in `dn_rec`
+                    None if l.deltanet.is_some() || l.kda.is_some() => (Vec::new(), Vec::new()),
+                    None => {
+                        // a hybrid layer may keep narrower keys or values
+                        // than the model-wide geometry (MiMo)
+                        let (kdim, vdim) = l.attn_geom.map_or(
+                            (
+                                cfg.n_head_kv * cfg.head_dim(),
+                                cfg.n_head_kv * cfg.head_dim(),
+                            ),
+                            |a| (a.n_head_kv * a.head_dim, a.n_head_kv * a.v_head_dim),
+                        );
+                        (vec![0f32; cfg.n_ctx * kdim], vec![0f32; cfg.n_ctx * vdim])
+                    }
                 }
             })
             .collect();
-        let conv: Vec<Vec<f32>> = layers
-            .iter()
-            .map(|l| match &l.shortconv {
-                Some(s) => vec![0f32; cfg.n_embd * (s.k - 1)],
-                // an Inkling layer keeps one ring per short convolution
-                None => vec![0f32; ink_conv_offsets(l, cfg.n_embd)[4]],
+        let mut conv: Vec<Vec<f32>> = (0..n_state)
+            .map(|v| {
+                let l = &layers[wl(v)];
+                match &l.shortconv {
+                    Some(s) => vec![0f32; cfg.n_embd * (s.k - 1)],
+                    // an Inkling layer keeps one ring per short convolution
+                    None => vec![0f32; ink_conv_offsets(l, cfg.n_embd)[4]],
+                }
             })
             .collect();
         // DeltaNet layers keep a [k_dim, v_dim] state per value head plus the
         // ring of their depthwise convolution; KDA layers keep a [hd, hd]
         // state per head plus three convolution rings.
-        let mut dn_rec = Vec::with_capacity(layers.len());
-        let mut conv = conv;
-        for (l, layer) in layers.iter().enumerate() {
+        let mut dn_rec = Vec::with_capacity(n_state);
+        for v in 0..n_state {
+            let layer = &layers[wl(v)];
             if let Some(d) = &layer.deltanet {
                 dn_rec.push(vec![0f32; cfg.dn_v_heads * cfg.dn_k_dim * cfg.dn_v_dim]);
                 let conv_dim = d.qkv.rows;
-                conv[l] = vec![0f32; conv_dim * (cfg.dn_conv_k - 1)];
+                conv[v] = vec![0f32; conv_dim * (cfg.dn_conv_k - 1)];
             } else if layer.kda.is_some() {
                 let width = cfg.kda_heads * cfg.kda_hd;
                 dn_rec.push(vec![0f32; cfg.kda_heads * cfg.kda_hd * cfg.kda_hd]);
-                conv[l] = vec![0f32; 3 * width * cfg.kda_conv_k];
+                conv[v] = vec![0f32; 3 * width * cfg.kda_conv_k];
             } else {
                 dn_rec.push(Vec::new());
             }
         }
         // GLM-5.3's indexer keeps the normalized key and the gate logit of
         // every position, next to the latent in the KV cache.
-        let index_state: Vec<(Vec<f32>, Vec<f32>)> = layers
-            .iter()
-            .map(|l| match &l.indexer {
+        let index_state: Vec<(Vec<f32>, Vec<f32>)> = (0..n_state)
+            .map(|v| match &layers[wl(v)].indexer {
                 Some(_) => (
                     vec![0f32; cfg.n_ctx * cfg.index_hd],
                     vec![0f32; cfg.n_ctx * cfg.index_hd],
@@ -2950,6 +3271,10 @@ impl MoeModel {
             out_sw: match g.tensor("output_res_score.weight") {
                 Some(_) => Some(load_tensor_f32(&g, "output_res_score.weight")?.1),
                 None => None,
+            },
+            loop_msg_q: match g.tensor("loop_msg_query.weight") {
+                Some(_) => load_tensor_f32(&g, "loop_msg_query.weight")?.1,
+                None => Vec::new(),
             },
             store,
         })
@@ -4023,6 +4348,78 @@ fn deltanet_forward(
     }
 }
 
+/// Inkling-2's block attention residual: each of the `nq` queries takes a
+/// softmax over the `nb` block states plus the partial stream, every state
+/// RMS-normalized without a weight and scored `dot(q, n) / sqrt(D)`; each
+/// output is the weighted sum of the normalized states.
+#[allow(dead_code)] // wired into forward_inkling2 next
+fn ink2_attn_res(
+    qs: &[f32],
+    nq: usize,
+    blocks: &[Vec<f32>],
+    nb: usize,
+    partial: &[f32],
+    d: usize,
+    outs: &mut [Vec<f32>],
+) {
+    let n = nb + 1;
+    let scale = 1.0 / (d as f32).sqrt();
+    let mut nrm = vec![0f32; n * d];
+    for b in 0..n {
+        let src = if b < nb { &blocks[b][..] } else { partial };
+        nrm[b * d..(b + 1) * d].copy_from_slice(&ink2_unorm(src, 1e-6));
+    }
+    for j in 0..nq {
+        let q = &qs[j * d..(j + 1) * d];
+        let mut w = vec![0f32; n];
+        for b in 0..n {
+            w[b] = q
+                .iter()
+                .zip(&nrm[b * d..(b + 1) * d])
+                .map(|(&x, &y)| x * y)
+                .sum::<f32>()
+                * scale;
+        }
+        softmax(&mut w);
+        let o = &mut outs[j];
+        o.clear();
+        o.resize(d, 0.0);
+        for b in 0..n {
+            for i in 0..d {
+                o[i] += w[b] * nrm[b * d + i];
+            }
+        }
+    }
+}
+
+/// Inkling-2's loop message gate: `out = (1 - tanh(F z)) h + tanh(G z) m`
+/// with `z = W [unorm(h); unorm(m)]`, `W` `[rank, 2D]`, `F`/`G` `[D, rank]`.
+/// `out` may alias `h`.
+#[allow(dead_code)] // wired into forward_inkling2 next
+fn ink2_loop_gate(
+    w: &QMat,
+    f: &QMat,
+    g: &QMat,
+    h: &[f32],
+    msg: &[f32],
+    out: &mut [f32],
+    rank: usize,
+    eps: f32,
+) {
+    let d = h.len();
+    let mut hn = ink2_unorm(h, eps);
+    hn.extend_from_slice(&ink2_unorm(msg, eps));
+    let mut z = vec![0f32; rank];
+    w.matvec(&hn, &mut z);
+    let mut fz = vec![0f32; d];
+    let mut gz = vec![0f32; d];
+    f.matvec(&z, &mut fz);
+    g.matvec(&z, &mut gz);
+    for i in 0..d {
+        out[i] = (1.0 - fz[i].tanh()) * h[i] + gz[i].tanh() * msg[i];
+    }
+}
+
 /// Kimi-K3's AttnRes mix: a softmax over the block prefixes seen so far plus
 /// the current one, each scored by `dot(v, sw) / sqrt(mean(v^2) + eps)`.
 ///
@@ -4899,6 +5296,18 @@ mod tests {
             mup: 1.0,
             n_shared: 0,
             inkling: false,
+            inkling2: false,
+            loop_passes: 1,
+            loop_start: 0,
+            loop_end: 0,
+            loop_rank: 0,
+            n_state: n_layer,
+            app_order: false,
+            qk_clip: 0.0,
+            rel_clip: 0.0,
+            res_block: 1,
+            gate_cap: 4.0,
+            up_cap: 25.0,
             hc_mult: 1,
             hc_iters: 0,
             hc_eps: 1e-6,
@@ -4992,6 +5401,18 @@ mod tests {
                         v_conv: None,
                         attn_conv: None,
                         mlp_conv: None,
+                        sink_proj: None,
+                        q_clip: Vec::new(),
+                        r_clip: Vec::new(),
+                        gate_proj: None,
+                        q_in_norm: None,
+                        k_in_norm: None,
+                        v_in_norm: None,
+                        attn_res_q: None,
+                        mlp_res_q: None,
+                        k_dyn: None,
+                        v_dyn: None,
+                        loop_ctrl: Vec::new(),
                         dense_scale: 1.0,
                         router_gscale: 1.0,
                         shared_experts: Vec::new(),
@@ -5009,6 +5430,7 @@ mod tests {
                 dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
                 index_state: (0..n_layer).map(|_| (Vec::new(), Vec::new())).collect(),
                 out_sw: None,
+                loop_msg_q: Vec::new(),
                 embed_norm_w: None,
                 pos: 0,
                 store: None,
