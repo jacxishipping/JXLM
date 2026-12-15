@@ -112,6 +112,29 @@ pub struct MoeConfig {
     /// ones in the router, and every weight (routed and shared) is
     /// renormalised together, including `expert_weights_scale`
     pub inkling: bool,
+    /// GLM-5.3's mHC: residual streams carried through every sub-layer, each
+    /// site mixing them with a learned map (`hc_mult`)
+    pub hc_mult: usize,
+    /// Sinkhorn iterations of the mHC combination matrix (`hc_iters`)
+    pub hc_iters: usize,
+    /// epsilon of the mHC Sinkhorn normalisation (`hc_eps`)
+    pub hc_eps: f32,
+    /// GLM-5.3's clamped SwiGLU: the gate is capped at this and the up path
+    /// clamped to its symmetric range; 0 disables the clamp (`swiglu_limit`)
+    pub swiglu_limit: f32,
+    /// GLM-5.3's sparse indexer of a full-attention layer: pools kept per
+    /// query and expanded to positions (`index_topk`)
+    pub index_topk: usize,
+    /// indexer heads and their width (`index_nh`, `index_hd`)
+    pub index_nh: usize,
+    pub index_hd: usize,
+    /// positions per pooled indexer entry, and whether a tail pool of
+    /// leftovers is appended (`index_kpool`, `index_kpool_tail`)
+    pub index_kpool: usize,
+    pub index_kpool_tail: bool,
+    /// GLM-5.3 (`glm5-next`): mHC residual streams, alternating KDA and MLA
+    /// layers, a sparse indexer on the full ones, NoPE attention
+    pub glm53: bool,
 }
 
 /// Architectures whose GGUF layout this engine knows how to read and run.
@@ -121,6 +144,7 @@ pub struct MoeConfig {
 /// per-architecture details differ.
 const SUPPORTED_ARCHS: &[&str] = &[
     "glm-dsa",
+    "glm5-next",
     "flint",
     "inkling",
     "kimi-k3",
@@ -140,7 +164,7 @@ const SUPPORTED_ARCHS: &[&str] = &[
 /// missing tensor.
 fn unsupported_reason(arch: &str) -> Option<&'static str> {
     Some(match arch {
-        "deepseek4" | "deepseek41" | "glm5-next" => "MLA attention with a sparse indexer",
+        "deepseek4" | "deepseek41" => "MLA attention with a sparse indexer",
         "inkling2" | "inkling2_loop" => "looped layers",
         "qwen4exp" | "qwen4moe" => "hybrid linear attention, PLE and MTP heads",
         "qwenimage" => "it is a diffusion image model, not a text LLM",
@@ -248,6 +272,8 @@ impl MoeConfig {
         // Inkling: a no-rope hybrid stack with a learned relative-position
         // bias, short convolutions around the sub-layers and shared experts
         let inkling = arch == "inkling";
+        // GLM-5.3: mHC residual streams, KDA and MLA layers, a sparse indexer
+        let glm53 = arch == "glm5-next";
         // DeltaNet widths, only present in the Qwen3.5/3.6 hybrid files
         let dn_v_heads = get_u(&p("ssm.time_step_rank")).unwrap_or(0);
         let dn_inner = get_u(&p("ssm.inner_size")).unwrap_or(0);
@@ -291,6 +317,7 @@ impl MoeConfig {
                 .unwrap_or(10_000.0),
             norm_topk: kimi
                 || inkling
+                || glm53
                 || matches!(
                     g.get_meta(&p("expert_weights_norm"))
                         .or_else(|| g.get_meta("norm_topk_prob")),
@@ -298,6 +325,7 @@ impl MoeConfig {
                 ),
             router_sigmoid: kimi
                 || inkling
+                || glm53
                 || g.get_meta(&p("expert_gating_func"))
                     .and_then(|v| v.as_u64())
                     .is_some_and(|v| v == 2),
@@ -356,6 +384,25 @@ impl MoeConfig {
                 .unwrap_or(1.0),
             n_shared: get_u(&p("expert_shared_count")).unwrap_or(0),
             inkling,
+            hc_mult: get_u(&p("hc_mult")).unwrap_or(1),
+            hc_iters: get_u(&p("hc_iters")).unwrap_or(0),
+            hc_eps: g
+                .get_meta(&p("hc_eps"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(1e-6),
+            swiglu_limit: g
+                .get_meta(&p("swiglu_limit"))
+                .and_then(|v| v.as_f32())
+                .unwrap_or(0.0),
+            index_topk: get_u(&p("index_topk")).unwrap_or(0),
+            index_nh: get_u(&p("index_nh")).unwrap_or(0),
+            index_hd: get_u(&p("index_hd")).unwrap_or(0),
+            index_kpool: get_u(&p("index_kpool")).unwrap_or(0),
+            index_kpool_tail: matches!(
+                g.get_meta(&p("index_kpool_tail")),
+                Some(MetaValue::Bool(true))
+            ),
+            glm53,
         })
     }
 }
@@ -932,23 +979,44 @@ impl Ffn {
         batch: usize,
         situ: Option<(f32, f32)>,
     ) -> io::Result<()> {
+        match situ {
+            Some((b1, b2)) => {
+                self.forward_batch_with(xs, out, batch, |g, u| situ_gate(g, u, b1, b2))
+            }
+            None => self.forward_batch_with(xs, out, batch, |g, u| silu(g) * u),
+        }
+    }
+
+    /// Like `forward_batch`, with GLM-5.3's clamped SwiGLU: the gate is
+    /// capped from above and the up-projection is clamped to ±`limit`
+    /// (neither has a floor).
+    pub fn forward_batch_clamped(
+        &self,
+        xs: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        limit: f32,
+    ) -> io::Result<()> {
+        self.forward_batch_with(xs, out, batch, |g, u| {
+            silu(g.min(limit)) * u.clamp(-limit, limit)
+        })
+    }
+
+    fn forward_batch_with(
+        &self,
+        xs: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        act: impl Fn(f32, f32) -> f32,
+    ) -> io::Result<()> {
         let n_ff = self.gate.rows();
         let n_embd = self.down.rows();
         let mut g = vec![0f32; batch * n_ff];
         let mut u = vec![0f32; batch * n_ff];
         self.gate.with(|m| m.matmul(xs, &mut g, batch))?;
         self.up.with(|m| m.matmul(xs, &mut u, batch))?;
-        match situ {
-            Some((b1, b2)) => {
-                for i in 0..batch * n_ff {
-                    g[i] = situ_gate(g[i], u[i], b1, b2);
-                }
-            }
-            None => {
-                for i in 0..batch * n_ff {
-                    g[i] = silu(g[i]) * u[i];
-                }
-            }
+        for i in 0..batch * n_ff {
+            g[i] = act(g[i], u[i]);
         }
         self.down.with(|m| m.matmul(&g, out, batch))?;
         debug_assert_eq!(out.len(), batch * n_embd);
@@ -1043,7 +1111,12 @@ pub struct Kda {
     pub q: QMat,
     pub k: QMat,
     pub v: QMat,
+    /// output gate: [n_heads*head_dim, n_embd], or the down-projection of a
+    /// low-rank gate (GLM-5.3's `g_a`)
     pub g: QMat,
+    /// up-projection of a low-rank output gate: [n_heads*head_dim, head_dim]
+    /// applied to `g`'s output (GLM-5.3's `g_b`); absent when `g` is dense
+    pub g_b: Option<QMat>,
     /// [n_embd, n_heads*head_dim]
     pub o: QMat,
     /// [n_heads*head_dim, conv_k] depthwise convolution taps of q, k and v
@@ -1062,6 +1135,38 @@ pub struct Kda {
     pub a: Vec<f32>,
     /// [head_dim] weight of the gated RMSNorm on each head's readout
     pub norm: Vec<f32>,
+}
+
+/// GLM-5.3's mHC site: the learned map that mixes `hc` residual streams into
+/// a `(2 + hc) * hc` vector of stream weights, a pre-team of `hc` copies, a
+/// post-team of `hc` deltas and an `hc x hc` combination matrix, plus a bias
+/// and three per-part scales.
+pub struct HcMix {
+    /// [(2 + hc) * hc, hc * n_embd]
+    pub f: Mat,
+    /// [(2 + hc) * hc]
+    pub base: Vec<f32>,
+    /// [3] scales of the pre, post and combination parts
+    pub scale: [f32; 3],
+}
+
+/// GLM-5.3's sparse indexer of a full-attention layer: it scores pooled
+/// blocks of the cached keys against a query and keeps the best pools, so
+/// attention only visits the positions they expand to.
+pub struct GlmIndexer {
+    /// [index_nh * index_hd, q_lora] queries, from the normalized q_a
+    pub wq: QMat,
+    /// [index_hd, n_embd] keys
+    pub wk: QMat,
+    /// [index_nh, n_embd] per-head weights, scaled by index_nh^-0.5 at use
+    pub wp: QMat,
+    /// [index_hd, n_embd] pooling logits
+    pub gate: QMat,
+    /// [index_hd] weight and bias of the layer norm on the keys
+    pub k_norm_w: Vec<f32>,
+    pub k_norm_b: Vec<f32>,
+    /// [index_kpool * index_hd] per-position bias inside a pool
+    pub ape: Vec<f32>,
 }
 
 /// Per-layer attention geometry of a hybrid stack whose sliding-window and
@@ -1175,6 +1280,12 @@ pub struct Layer {
     /// shared experts that are normalized together with the routed ones
     /// (Inkling)
     pub shared_experts: Vec<Ffn>,
+    /// GLM-5.3's mHC mix of the attention site
+    pub hc_attn: Option<HcMix>,
+    /// GLM-5.3's mHC mix of the FFN site
+    pub hc_ffn: Option<HcMix>,
+    /// GLM-5.3's sparse indexer, on the full-attention layers
+    pub indexer: Option<GlmIndexer>,
 }
 
 /// Latent mixture of experts: the experts read a projection of the layer
@@ -1216,6 +1327,9 @@ pub struct MoeModel {
     /// v_dim]` matrix of every value head, or [n_heads * head_dim *
     /// head_dim] for Kimi-K3's KDA, empty on other layers
     pub dn_rec: Vec<Vec<f32>>,
+    /// GLM-5.3's indexer state per layer: (pooled keys, pooling logits), each
+    /// [n_ctx, index_hd], empty on other layers
+    pub index_state: Vec<(Vec<f32>, Vec<f32>)>,
     /// AttnRes score vector of the output block (Kimi-K3)
     pub out_sw: Option<Vec<f32>>,
     /// expert streaming store, when expert weights are not resident
@@ -1665,8 +1779,10 @@ impl MoeModel {
             // Inkling's shared experts are normalized together with the
             // routed ones, and the file stacks them along a third dimension:
             // gate/up are [n_embd, n_ff, ns] and down is [n_ff, n_embd, ns].
+            // A single shared expert is already `shared` above, so splitting
+            // only starts at two.
             let mut shared_experts = Vec::new();
-            if has_router && cfg.n_shared > 0 && g.tensor(&p("ffn_gate_shexp.weight")).is_some() {
+            if has_router && cfg.n_shared > 1 && g.tensor(&p("ffn_gate_shexp.weight")).is_some() {
                 let sg = load_mat(&g, &p("ffn_gate_shexp.weight"))?;
                 let su = load_mat(&g, &p("ffn_up_shexp.weight"))?;
                 let sd = load_mat(&g, &p("ffn_down_shexp.weight"))?;
@@ -1813,8 +1929,9 @@ impl MoeModel {
             // the sliding pattern.
             let rotary = if cfg.arch == "muse-spark" {
                 sliding_layer
-            } else if cfg.arch == "inkling" {
-                // positions come from the learned relative bias, not rope
+            } else if cfg.arch == "inkling" || cfg.glm53 {
+                // positions come from the learned relative bias (Inkling) or
+                // from nothing at all: GLM-5.3 is NoPE
                 false
             } else {
                 rope_pattern
@@ -1916,10 +2033,12 @@ impl MoeModel {
                 // The absorbed attention reads single rows of k_b/v_b and
                 // columns of v_b, so those two are held dequantized.
                 let q_b = load_qmat(&g, &p("attn_q_b.weight"))?;
-                // Kimi-K3 stores k_b as [head][kv_lora][nope], while the
-                // absorbed query reads [head][nope][kv_lora] rows: transpose.
+                // Kimi-K3 and GLM-5.3 store k_b as [head][kv_lora][nope],
+                // while the absorbed query reads [head][nope][kv_lora] rows:
+                // transpose.
                 let kimi = cfg.arch == "kimi-k3";
-                let k_b = if kimi {
+                let k_transposed = kimi || cfg.glm53;
+                let k_b = if k_transposed {
                     let raw = load_mat(&g, &p("attn_k_b.weight"))?;
                     if (raw.rows, raw.cols) != (cfg.n_head * kv_lora, qk_nope) {
                         return Err(io::Error::new(
@@ -2392,13 +2511,26 @@ impl MoeModel {
                 let k_w = proj("attn_k.weight", width, cfg.n_embd)?;
                 let v_w = proj("attn_v.weight", width, cfg.n_embd)?;
                 // the KDA output gate is `attn_g` here and `ssm_g` in the
-                // GGUF name map colibri uses
+                // GGUF name map colibri uses; GLM-5.3 splits it into a
+                // down-projection `ssm_g_a` and an up-projection `ssm_g_b`
                 let g_name = if g.tensor(&p("attn_g.weight")).is_some() {
                     "attn_g.weight"
+                } else if g.tensor(&p("ssm_g_a.weight")).is_some() {
+                    "ssm_g_a.weight"
                 } else {
                     "ssm_g.weight"
                 };
-                let g_w = proj(g_name, width, cfg.n_embd)?;
+                let g_rows = if g_name == "ssm_g_a.weight" {
+                    hd
+                } else {
+                    width
+                };
+                let g_w = proj(g_name, g_rows, cfg.n_embd)?;
+                let g_b = if g_name == "ssm_g_a.weight" {
+                    Some(proj("ssm_g_b.weight", width, hd)?)
+                } else {
+                    None
+                };
                 let o = proj("attn_output.weight", cfg.n_embd, width)?;
                 let f_a = proj("ssm_f_a.weight", hd, cfg.n_embd)?;
                 let f_b = proj("ssm_f_b.weight", width, hd)?;
@@ -2470,6 +2602,7 @@ impl MoeModel {
                     k: k_w,
                     v: v_w,
                     g: g_w,
+                    g_b,
                     o,
                     conv_q,
                     conv_k,
@@ -2622,6 +2755,35 @@ impl MoeModel {
                 }
                 None => None,
             };
+            // GLM-5.3's mHC mixes and sparse indexer, per layer
+            let hc = |site: &str| -> io::Result<Option<HcMix>> {
+                if cfg.hc_mult <= 1 {
+                    return Ok(None);
+                }
+                let f = load_mat(&g, &p(&format!("hc_{site}_fn.weight")))?;
+                let base = load_tensor_f32(&g, &p(&format!("hc_{site}_base.weight")))?.1;
+                let scale = load_tensor_f32(&g, &p(&format!("hc_{site}_scale.weight")))?.1;
+                Ok(Some(HcMix {
+                    f,
+                    base,
+                    scale: [scale[0], scale[1], scale[2]],
+                }))
+            };
+            let hc_attn = hc("attn")?;
+            let hc_ffn = hc("ffn")?;
+            let indexer = if mla.is_none() || !cfg.glm53 {
+                None
+            } else {
+                Some(GlmIndexer {
+                    wq: load_qmat(&g, &p("indexer.attn_q_b.weight"))?,
+                    wk: load_qmat(&g, &p("indexer.attn_k.weight"))?,
+                    wp: load_qmat(&g, &p("indexer.proj.weight"))?,
+                    gate: load_qmat(&g, &p("indexer_compressor_gate.weight"))?,
+                    k_norm_w: load_tensor_f32(&g, &p("indexer.k_norm.weight"))?.1,
+                    k_norm_b: load_tensor_f32(&g, &p("indexer.k_norm.bias"))?.1,
+                    ape: load_tensor_f32(&g, &p("indexer_compressor_ape.weight"))?.1,
+                })
+            };
             layers.push(Layer {
                 attn_norm: load_tensor_f32(&g, &p("attn_norm.weight"))?.1,
                 wq,
@@ -2686,6 +2848,9 @@ impl MoeModel {
                 dense_scale,
                 router_gscale,
                 shared_experts,
+                hc_attn,
+                hc_ffn,
+                indexer,
             });
         }
         // An MLA layer caches a shared latent plus the roped key instead of
@@ -2743,6 +2908,18 @@ impl MoeModel {
                 dn_rec.push(Vec::new());
             }
         }
+        // GLM-5.3's indexer keeps the pooled keys and pooling logits of every
+        // position, next to the latent in the KV cache.
+        let index_state: Vec<(Vec<f32>, Vec<f32>)> = layers
+            .iter()
+            .map(|l| match &l.indexer {
+                Some(_) => (
+                    vec![0f32; cfg.n_ctx * cfg.index_hd],
+                    vec![0f32; cfg.n_ctx * cfg.index_hd],
+                ),
+                None => (Vec::new(), Vec::new()),
+            })
+            .collect();
         // Tied embeddings: the output projection is the token embedding.
         let output = if g.tensor("output.weight").is_some() {
             load_qmat(&g, "output.weight")?
@@ -2769,6 +2946,7 @@ impl MoeModel {
             pos: 0,
             conv,
             dn_rec,
+            index_state,
             out_sw: match g.tensor("output_res_score.weight") {
                 Some(_) => Some(load_tensor_f32(&g, "output_res_score.weight")?.1),
                 None => None,
@@ -3355,6 +3533,17 @@ impl MoeModel {
         Ok(())
     }
 
+    /// Run one feed-forward block with this model's activation: GLM-5.3's
+    /// clamped SwiGLU when `swiglu_limit` is set, SiTU-GLU for Kimi-K3,
+    /// plain SwiGLU otherwise.
+    fn ffn_act(&self, f: &Ffn, xs: &[f32], out: &mut [f32], batch: usize) -> io::Result<()> {
+        if self.cfg.swiglu_limit > 0.0 {
+            f.forward_batch_clamped(xs, out, batch, self.cfg.swiglu_limit)
+        } else {
+            f.forward_batch_act(xs, out, batch, self.cfg.situ)
+        }
+    }
+
     /// The FFN itself on the already-normed input `h`: the routed experts
     /// (with the shared ones) or the dense MLP. The post-norm and the
     /// residual stay with the caller, so Kimi-K3's AttnRes can mix before
@@ -3461,7 +3650,7 @@ impl MoeModel {
                                 .copy_from_slice(&inp[b * width..(b + 1) * width]);
                         }
                         let mut ys = vec![0f32; m * width];
-                        layer.experts[e].forward_batch_act(&xs, &mut ys, m, cfg.situ)?;
+                        self.ffn_act(&layer.experts[e], &xs, &mut ys, m)?;
                         // Muse Spark normalizes every expert's output
                         // before it joins the weighted sum
                         if let Some(l) = &layer.latent {
@@ -3504,7 +3693,7 @@ impl MoeModel {
             // Inkling's shared experts each carry their own normalized weight
             for (j, se) in layer.shared_experts.iter().enumerate() {
                 let mut e_out = vec![0f32; batch * n_embd];
-                se.forward_batch_act(h, &mut e_out, batch, cfg.situ)?;
+                self.ffn_act(se, h, &mut e_out, batch)?;
                 for b in 0..batch {
                     let w = shared_w[b * ns + j];
                     for d in 0..n_embd {
@@ -3514,7 +3703,7 @@ impl MoeModel {
             }
             if let Some(shared) = &layer.shared {
                 let mut e_out = vec![0f32; batch * n_embd];
-                shared.forward_batch_act(h, &mut e_out, batch, cfg.situ)?;
+                self.ffn_act(shared, h, &mut e_out, batch)?;
                 for b in 0..batch {
                     // a gated shared expert scales by sigmoid(gate(h));
                     // without a gate weight it contributes as is
@@ -3532,7 +3721,7 @@ impl MoeModel {
                 }
             }
         } else if let Some(dense) = &layer.dense {
-            dense.forward_batch_act(h, &mut ffn_out, batch, cfg.situ)?;
+            self.ffn_act(dense, h, &mut ffn_out, batch)?;
             // Inkling scales its dense MLP's output (mlp.global_scale)
             if layer.dense_scale != 1.0 {
                 for v in &mut ffn_out {
@@ -3744,7 +3933,15 @@ fn kda_forward(
     d.q.matmul(h, &mut q, batch);
     d.k.matmul(h, &mut kx, batch);
     d.v.matmul(h, &mut v, batch);
-    d.g.matmul(h, &mut gp, batch);
+    // the output gate is either one dense projection or a low-rank pair
+    match &d.g_b {
+        Some(g_b) => {
+            let mut low = vec![0f32; batch * d.g.rows];
+            d.g.matmul(h, &mut low, batch);
+            g_b.matmul(&low, &mut gp, batch);
+        }
+        None => d.g.matmul(h, &mut gp, batch),
+    }
     let mut t1 = vec![0f32; batch * hd];
     d.f_a.matmul(h, &mut t1, batch);
     let mut graw = vec![0f32; batch * width];
@@ -4078,6 +4275,16 @@ mod tests {
             mup: 1.0,
             n_shared: 0,
             inkling: false,
+            hc_mult: 1,
+            hc_iters: 0,
+            hc_eps: 1e-6,
+            swiglu_limit: 0.0,
+            index_topk: 0,
+            index_nh: 0,
+            index_hd: 0,
+            index_kpool: 0,
+            index_kpool_tail: false,
+            glm53: false,
         };
         // Built twice from the same seed, so both runs see identical weights
         // (QMat is not Clone) while every layer and expert still differs from
@@ -4164,6 +4371,9 @@ mod tests {
                         dense_scale: 1.0,
                         router_gscale: 1.0,
                         shared_experts: Vec::new(),
+                        hc_attn: None,
+                        hc_ffn: None,
+                        indexer: None,
                     })
                     .collect(),
                 output_norm: vec_of(s, n_embd, 0.2).iter().map(|x| 1.0 + x).collect(),
@@ -4173,6 +4383,7 @@ mod tests {
                     .collect(),
                 conv: (0..n_layer).map(|_| Vec::new()).collect(),
                 dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
+                index_state: (0..n_layer).map(|_| (Vec::new(), Vec::new())).collect(),
                 out_sw: None,
                 embed_norm_w: None,
                 pos: 0,
