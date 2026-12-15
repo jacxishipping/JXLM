@@ -2908,8 +2908,8 @@ impl MoeModel {
                 dn_rec.push(Vec::new());
             }
         }
-        // GLM-5.3's indexer keeps the pooled keys and pooling logits of every
-        // position, next to the latent in the KV cache.
+        // GLM-5.3's indexer keeps the normalized key and the gate logit of
+        // every position, next to the latent in the KV cache.
         let index_state: Vec<(Vec<f32>, Vec<f32>)> = layers
             .iter()
             .map(|l| match &l.indexer {
@@ -2981,6 +2981,12 @@ impl MoeModel {
     pub fn forward_tokens(&mut self, tokens: &[u32]) -> io::Result<Vec<f32>> {
         let batch = tokens.len();
         assert!(batch > 0, "empty token batch");
+        // GLM-5.3 runs its own stack: mHC residual streams around every
+        // sub-layer, a KDA or sparse-MLA attention, a clamped-SwiGLU MoE and
+        // no final scaling of the logits
+        if self.cfg.glm53 {
+            return self.forward_glm53(tokens);
+        }
         let n_embd = self.cfg.n_embd;
         let n_head = self.cfg.n_head;
         let n_head_kv = self.cfg.n_head_kv;
@@ -3507,6 +3513,147 @@ impl MoeModel {
         Ok(logits)
     }
 
+    /// GLM-5.3's stack: the embedding is replicated into `hc_mult` residual
+    /// streams, every sub-layer (attention, then FFN) enters through an mHC
+    /// site that collapses the streams, runs the block on the collapsed row
+    /// and writes the result back into the streams, and the streams are
+    /// averaged at the end before the final norm and the head.
+    fn forward_glm53(&mut self, tokens: &[u32]) -> io::Result<Vec<f32>> {
+        let cfg = &self.cfg;
+        let n = tokens.len();
+        let d = cfg.n_embd;
+        let hc = cfg.hc_mult.max(1);
+        let hc_iters = cfg.hc_iters;
+        let hc_eps = cfg.hc_eps;
+        let eps = cfg.rms_eps;
+        let pos0 = self.pos;
+        assert!(
+            pos0 + n <= cfg.n_ctx,
+            "context exhausted: {} positions of {}",
+            pos0 + n,
+            cfg.n_ctx
+        );
+        let mut streams = vec![0f32; n * hc * d];
+        for (b, &t) in tokens.iter().enumerate() {
+            assert!(
+                (t as usize) < cfg.vocab_size,
+                "token outside the vocabulary"
+            );
+            let row = &self.token_embd.data[t as usize * d..(t as usize + 1) * d];
+            for s in 0..hc {
+                streams[(b * hc + s) * d..(b * hc + s + 1) * d].copy_from_slice(row);
+            }
+        }
+        let mut next = vec![0f32; n * hc * d];
+        let mut collapsed = vec![0f32; n * d];
+        let mut normed = vec![0f32; n * d];
+        let mut branch = vec![0f32; n * d];
+        let mut post = vec![0f32; n * hc];
+        let mut comb = vec![0f32; n * hc * hc];
+        for (li, layer) in self.layers.iter().enumerate() {
+            // two sites per layer: attention first, then the FFN
+            for site in 0..2 {
+                let mix = match site {
+                    0 => layer.hc_attn.as_ref(),
+                    _ => layer.hc_ffn.as_ref(),
+                };
+                for t in 0..n {
+                    let (lo, hi) = (t * hc * d, (t + 1) * hc * d);
+                    let (plo, phi) = (t * hc, (t + 1) * hc);
+                    let (clo, chi) = (t * hc * hc, (t + 1) * hc * hc);
+                    match mix {
+                        Some(mx) => hc_pre(
+                            &mut collapsed[t * d..(t + 1) * d],
+                            &mut post[plo..phi],
+                            &mut comb[clo..chi],
+                            &streams[lo..hi],
+                            mx,
+                            hc,
+                            d,
+                            hc_iters,
+                            eps,
+                            hc_eps,
+                        ),
+                        // no mix (hc_mult == 1): the single stream passes
+                        // through and the post site is a plain residual add
+                        None => {
+                            collapsed[t * d..(t + 1) * d].copy_from_slice(&streams[lo..lo + d]);
+                            post[plo] = 1.0;
+                            comb[clo] = 1.0;
+                        }
+                    }
+                }
+                let norm_w = match site {
+                    0 => &layer.attn_norm,
+                    _ => &layer.ffn_norm,
+                };
+                for t in 0..n {
+                    let r = rmsnorm(&collapsed[t * d..(t + 1) * d], norm_w, eps);
+                    normed[t * d..(t + 1) * d].copy_from_slice(&r);
+                }
+                branch.fill(0.0);
+                if site == 0 {
+                    if let Some(kd) = &layer.kda {
+                        kda_forward(
+                            &self.cfg,
+                            kd,
+                            &mut self.dn_rec[li],
+                            &mut self.conv[li],
+                            &normed,
+                            &mut branch,
+                            n,
+                        );
+                    } else if let Some(m) = &layer.mla {
+                        glm_mla_forward(
+                            &self.cfg,
+                            &mut self.kv[li],
+                            m,
+                            layer.indexer.as_ref(),
+                            &mut self.index_state[li],
+                            &normed,
+                            &mut branch,
+                            n,
+                            pos0,
+                        );
+                    }
+                } else {
+                    branch.copy_from_slice(&self.ffn_body(layer, &normed, n)?);
+                }
+                for t in 0..n {
+                    let (lo, hi) = (t * hc * d, (t + 1) * hc * d);
+                    let (plo, phi) = (t * hc, (t + 1) * hc);
+                    let (clo, chi) = (t * hc * hc, (t + 1) * hc * hc);
+                    hc_post(
+                        &mut next[lo..hi],
+                        &branch[t * d..(t + 1) * d],
+                        &streams[lo..hi],
+                        &post[plo..phi],
+                        &comb[clo..chi],
+                        hc,
+                        d,
+                    );
+                }
+                std::mem::swap(&mut streams, &mut next);
+            }
+        }
+        // the streams close with an unweighted mean
+        let mut x = vec![0f32; n * d];
+        for t in 0..n {
+            for j in 0..d {
+                let mut sum = 0f32;
+                for s in 0..hc {
+                    sum += streams[(t * hc + s) * d + j];
+                }
+                x[t * d + j] = sum / hc as f32;
+            }
+        }
+        let h = rmsnorm(&x[(n - 1) * d..], &self.output_norm, eps);
+        let mut logits = vec![0f32; self.output.rows];
+        self.output.matvec(&h, &mut logits);
+        self.pos += n;
+        Ok(logits)
+    }
+
     /// The FFN half of a layer: norm, dense or routed experts, the shared
     /// expert, the optional post-norm and the residual add into `x`.
     fn forward_ffn_layer(&self, layer: &Layer, x: &mut [f32], batch: usize) -> io::Result<()> {
@@ -3581,7 +3728,11 @@ impl MoeModel {
             // ones in the router, and normalizes the top-k routed weights
             // together with the shared ones
             let ns = layer.shared_experts.len();
-            let et = cfg.n_expert + ns;
+            // GLM-5.3's shared experts are not gated by the router: they run
+            // unweighted beside the routed ones, whose weights are
+            // renormalised over the top-k alone
+            let gated_shared = ns > 0 && !cfg.glm53;
+            let et = cfg.n_expert + if gated_shared { ns } else { 0 };
             let mut shared_w = vec![0f32; batch * ns];
             for b in 0..batch {
                 let mut logits = vec![0f32; et];
@@ -3608,7 +3759,7 @@ impl MoeModel {
                     kc.total_cmp(&ka).then(a.cmp(&c))
                 });
                 let top = &order[..cfg.n_expert_used];
-                let wsum: f32 = if ns > 0 {
+                let wsum: f32 = if gated_shared {
                     top.iter().map(|&e| logits[e]).sum::<f32>()
                         + logits[cfg.n_expert..].iter().sum::<f32>()
                 } else if cfg.norm_topk {
@@ -3631,7 +3782,11 @@ impl MoeModel {
                     groups[e].push((b, rscale * wscale * logits[e]));
                 }
                 for j in 0..ns {
-                    shared_w[b * ns + j] = rscale * wscale * logits[cfg.n_expert + j];
+                    shared_w[b * ns + j] = if gated_shared {
+                        rscale * wscale * logits[cfg.n_expert + j]
+                    } else {
+                        1.0
+                    };
                 }
             }
             let parts: Vec<Vec<f32>> = {
@@ -4171,6 +4326,475 @@ fn mla_forward(
     for i in 0..batch * n_embd {
         x[i] += attn_out[i];
     }
+}
+
+/// Layer normalization with a bias: subtract the mean, scale by the inverse
+/// standard deviation and apply the weight and bias. GLM-5.3's indexer
+/// normalizes its keys this way, with an epsilon of its own.
+fn layer_norm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
+    let n = x.len() as f32;
+    let mean = x.iter().sum::<f32>() / n;
+    let variance = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+    let inverse = 1.0 / (variance + eps).sqrt();
+    x.iter()
+        .zip(w)
+        .zip(b)
+        .map(|((&v, &w), &b)| (v - mean) * inverse * w + b)
+        .collect()
+}
+
+/// GLM-5.3's mHC sigmoid, written the way the reference does it: the sign
+/// picks the form so the exponential never overflows.
+fn hc_sigmoid(value: f32) -> f32 {
+    if value >= 0.0 {
+        1.0 / (1.0 + (-value).exp())
+    } else {
+        let growth = value.exp();
+        growth / (1.0 + growth)
+    }
+}
+
+/// Split the mix logits of an mHC site into the pre and post stream weights
+/// and the `hc x hc` combination matrix, projected onto the doubly
+/// stochastic manifold by Sinkhorn normalization.
+#[allow(clippy::too_many_arguments)]
+fn hc_split_sinkhorn(
+    pre: &mut [f32],
+    post: &mut [f32],
+    comb: &mut [f32],
+    mixes: &[f32],
+    scale: &[f32; 3],
+    base: &[f32],
+    hc: usize,
+    iterations: usize,
+    eps: f32,
+) {
+    for i in 0..hc {
+        pre[i] = hc_sigmoid(mixes[i] * scale[0] + base[i]) + eps;
+        post[i] = 2.0 * hc_sigmoid(mixes[hc + i] * scale[1] + base[hc + i]);
+    }
+    for row in 0..hc {
+        let mut maximum = f32::NEG_INFINITY;
+        for column in 0..hc {
+            let index = 2 * hc + row * hc + column;
+            let value = mixes[index] * scale[2] + base[index];
+            comb[row * hc + column] = value;
+            if value > maximum {
+                maximum = value;
+            }
+        }
+        let mut sum = 0f32;
+        for column in 0..hc {
+            let value = (comb[row * hc + column] - maximum).exp();
+            comb[row * hc + column] = value;
+            sum += value;
+        }
+        for column in 0..hc {
+            comb[row * hc + column] = comb[row * hc + column] / sum + eps;
+        }
+    }
+    // the reference normalizes the columns once before the iterations, and
+    // each iteration then does a row pass and a column pass
+    let mut sums = vec![0f32; hc];
+    for (column, sum) in sums.iter_mut().enumerate() {
+        *sum = (0..hc).map(|row| comb[row * hc + column]).sum();
+    }
+    for row in 0..hc {
+        for column in 0..hc {
+            comb[row * hc + column] /= sums[column] + eps;
+        }
+    }
+    for _iteration in 1..iterations {
+        for (row, sum) in sums.iter_mut().enumerate() {
+            *sum = (0..hc).map(|column| comb[row * hc + column]).sum();
+        }
+        for row in 0..hc {
+            for column in 0..hc {
+                comb[row * hc + column] /= sums[row] + eps;
+            }
+        }
+        for (column, sum) in sums.iter_mut().enumerate() {
+            *sum = (0..hc).map(|row| comb[row * hc + column]).sum();
+        }
+        for row in 0..hc {
+            for column in 0..hc {
+                comb[row * hc + column] /= sums[column] + eps;
+            }
+        }
+    }
+}
+
+/// Entering a GLM-5.3 mHC site: rescale the flattened streams by their RMS,
+/// map them to `(2 + hc) * hc` mix logits, split those, and collapse the
+/// streams into `output` with the pre weights. `post` and `comb` are handed
+/// back for the matching [`hc_post`].
+#[allow(clippy::too_many_arguments)]
+fn hc_pre(
+    output: &mut [f32],
+    post: &mut [f32],
+    comb: &mut [f32],
+    input: &[f32],
+    mix: &HcMix,
+    hc: usize,
+    dimension: usize,
+    iterations: usize,
+    norm_eps: f32,
+    hc_eps: f32,
+) {
+    let flattened = hc * dimension;
+    let mean_square = input.iter().map(|v| v * v).sum::<f32>();
+    let inverse_rms = 1.0 / (mean_square / flattened as f32 + norm_eps).sqrt();
+    let mix_count = (2 + hc) * hc;
+    let mut mixes = vec![0f32; mix_count];
+    for (row, m) in mixes.iter_mut().enumerate() {
+        let weights = &mix.f.data[row * flattened..(row + 1) * flattened];
+        *m = dot(weights, input) * inverse_rms;
+    }
+    let mut pre = vec![0f32; hc];
+    hc_split_sinkhorn(
+        &mut pre, post, comb, &mixes, &mix.scale, &mix.base, hc, iterations, hc_eps,
+    );
+    for (column, o) in output.iter_mut().enumerate() {
+        let mut sum = 0f32;
+        for (copy, &p) in pre.iter().enumerate() {
+            sum += p * input[copy * dimension + column];
+        }
+        *o = sum;
+    }
+}
+
+/// Leaving a GLM-5.3 mHC site: mix the residual streams through `comb` and
+/// add the block's output where `post` says it goes.
+fn hc_post(
+    output: &mut [f32],
+    branch: &[f32],
+    residual: &[f32],
+    post: &[f32],
+    comb: &[f32],
+    hc: usize,
+    dimension: usize,
+) {
+    for destination in 0..hc {
+        for column in 0..dimension {
+            let mut value = 0f32;
+            for source in 0..hc {
+                value += comb[source * hc + destination] * residual[source * dimension + column];
+            }
+            value += post[destination] * branch[column];
+            output[destination * dimension + column] = value;
+        }
+    }
+}
+
+/// Width of one GLM-5.3 indexer row: `topk` expanded positions, plus the
+/// `pool - 1` tail slots when the tail pool is enabled.
+fn glm_index_width(topk: usize, pool: usize, with_tail: bool) -> usize {
+    if with_tail {
+        topk + pool - 1
+    } else {
+        topk
+    }
+}
+
+/// GLM-5.3's sparse indexer: pool the cached keys `pool` at a time with a
+/// softmax over per-position logits, score every complete pool against each
+/// query head (a ReLU on the dot, scaled by `dim^-0.5` and the head weight),
+/// and keep the best `topk / pool` pools per query, expanded back to
+/// positions. A tail pool of the positions that do not fill a whole pool is
+/// appended when `with_tail` is set. Unselected slots stay -1.
+///
+/// `queries` holds rows `q_from..q_to` (indexed from `q_from`), while `keys`,
+/// `gates` and `head_w` cover the whole `sequence` seen so far.
+#[allow(clippy::too_many_arguments)]
+fn glm_index_select(
+    out: &mut [i32],
+    queries: &[f32],
+    keys: &[f32],
+    gates: &[f32],
+    head_w: &[f32],
+    ape: &[f32],
+    sequence: usize,
+    q_from: usize,
+    q_to: usize,
+    heads: usize,
+    dim: usize,
+    pool: usize,
+    topk: usize,
+    with_tail: bool,
+) {
+    let width = glm_index_width(topk, pool, with_tail);
+    let pools = sequence.div_ceil(pool);
+    let wanted = topk / pool;
+    let mut pooled = vec![0f32; pools * dim];
+    let mut scores = vec![0f32; pools];
+    let mut complete = vec![false; pools];
+    let mut taken = vec![false; pools];
+    for p in 0..pools {
+        let start = p * pool;
+        complete[p] = start + pool <= sequence;
+        if !complete[p] {
+            continue;
+        }
+        for d in 0..dim {
+            let mut maximum = f32::NEG_INFINITY;
+            for j in 0..pool {
+                let logit = gates[(start + j) * dim + d] + ape[j * dim + d];
+                if logit > maximum {
+                    maximum = logit;
+                }
+            }
+            let mut total = 0f32;
+            for j in 0..pool {
+                total += (gates[(start + j) * dim + d] + ape[j * dim + d] - maximum).exp();
+            }
+            let mut mixed = 0f32;
+            for j in 0..pool {
+                let weight =
+                    (gates[(start + j) * dim + d] + ape[j * dim + d] - maximum).exp() / total;
+                mixed += weight * keys[(start + j) * dim + d];
+            }
+            pooled[p * dim + d] = mixed;
+        }
+    }
+    let scale = 1.0 / (dim as f32).sqrt();
+    for q in q_from..q_to {
+        let row = &mut out[(q - q_from) * width..(q - q_from + 1) * width];
+        row.fill(-1);
+        for p in 0..pools {
+            // a pool is visible only once it is complete and entirely
+            // behind the query
+            if !complete[p] || (p + 1) * pool - 1 > q {
+                scores[p] = f32::NEG_INFINITY;
+                continue;
+            }
+            let mut score = 0f32;
+            for h in 0..heads {
+                let query = &queries[((q - q_from) * heads + h) * dim..][..dim];
+                let dot = dot(query, &pooled[p * dim..(p + 1) * dim]);
+                if dot > 0.0 {
+                    score += head_w[(q - q_from) * heads + h] * dot * scale;
+                }
+            }
+            scores[p] = score;
+        }
+        for rank in 0..wanted {
+            let mut best = usize::MAX;
+            for p in 0..pools {
+                if taken[p] || scores[p] == f32::NEG_INFINITY {
+                    continue;
+                }
+                if best == usize::MAX || scores[p] > scores[best] {
+                    best = p;
+                }
+            }
+            if best == usize::MAX {
+                break;
+            }
+            taken[best] = true;
+            for j in 0..pool {
+                row[rank * pool + j] = (best * pool + j) as i32;
+            }
+        }
+        taken.fill(false);
+        if with_tail {
+            // every position before the query is valid, so the tail is what
+            // the last incomplete pool holds
+            let visible = q + 1;
+            let tail = visible % pool;
+            let tail_start = visible - tail;
+            for j in 0..tail.min(pool - 1) {
+                row[topk + j] = (tail_start + j) as i32;
+            }
+        }
+    }
+}
+
+/// GLM-5.3's full-attention layer: MLA over the latent cache, restricted to
+/// the positions the sparse indexer selected, with no rotary part, no
+/// softmax sink and no output gate. `out` is overwritten.
+#[allow(clippy::too_many_arguments)]
+fn glm_mla_forward(
+    cfg: &MoeConfig,
+    kv: &mut (Vec<f32>, Vec<f32>),
+    m: &Mla,
+    indexer: Option<&GlmIndexer>,
+    index_state: &mut (Vec<f32>, Vec<f32>),
+    h: &[f32],
+    out: &mut [f32],
+    batch: usize,
+    pos0: usize,
+) {
+    let n_embd = cfg.n_embd;
+    let n_head = cfg.n_head;
+    let (nope, kv_lora, v_head) = (m.qk_nope, m.kv_lora, m.v_head);
+    let seen = pos0 + batch;
+    // query: down-project (optional), norm, up-project
+    let q_rank = m.q_a.as_ref().map_or(n_embd, |q| q.rows);
+    let mut qr = vec![0f32; batch * q_rank];
+    match &m.q_a {
+        Some(q_a) => q_a.matmul(h, &mut qr, batch),
+        None => qr.copy_from_slice(h),
+    }
+    if let Some(w) = &m.q_a_norm {
+        for b in 0..batch {
+            let row = rmsnorm(&qr[b * q_rank..(b + 1) * q_rank], w, cfg.rms_eps);
+            qr[b * q_rank..(b + 1) * q_rank].copy_from_slice(&row);
+        }
+    }
+    let mut queries = vec![0f32; batch * n_head * nope];
+    m.q_b.matmul(&qr, &mut queries, batch);
+    // key/value latent; a NoPE layer has no roped half at all
+    if let (Some(kv_a), Some(kv_a_norm)) = (&m.kv_a, &m.kv_a_norm) {
+        let mut comp = vec![0f32; batch * kv_lora];
+        kv_a.matmul(h, &mut comp, batch);
+        let latent = &mut kv.0;
+        for b in 0..batch {
+            let pos = pos0 + b;
+            let l = rmsnorm(
+                &comp[b * kv_lora..(b + 1) * kv_lora],
+                kv_a_norm,
+                cfg.rms_eps,
+            );
+            latent[pos * kv_lora..(pos + 1) * kv_lora].copy_from_slice(&l);
+        }
+    }
+    let latent = &kv.0;
+    // absorb k_b into the query: one latent-wide vector per token and head
+    let mut absorbed = vec![0f32; batch * n_head * kv_lora];
+    for b in 0..batch {
+        for hh in 0..n_head {
+            let qb = &queries[(b * n_head + hh) * nope..][..nope];
+            let ab = &mut absorbed[(b * n_head + hh) * kv_lora..][..kv_lora];
+            for (d, &qd) in qb.iter().enumerate() {
+                if qd == 0.0 {
+                    continue;
+                }
+                let row = &m.k_b[(hh * nope + d) * kv_lora..][..kv_lora];
+                for (a, &w) in ab.iter_mut().zip(row) {
+                    *a += qd * w;
+                }
+            }
+        }
+    }
+    // the indexer's queries come from the normalized q_a, its keys from the
+    // hidden with a layer norm (bias included), its gate logits and per-head
+    // weights from the hidden as well
+    let mut width = seen;
+    let mut selected = vec![0i32; batch * width];
+    if let Some(idx) = indexer {
+        let (ih, id) = (cfg.index_nh, cfg.index_hd);
+        let pool = cfg.index_kpool.max(1);
+        width = glm_index_width(cfg.index_topk, pool, cfg.index_kpool_tail);
+        selected = vec![0i32; batch * width];
+        let (ikeys, igates) = index_state;
+        let mut iq = vec![0f32; batch * ih * id];
+        idx.wq.matmul(&qr, &mut iq, batch);
+        idx.wk.matmul(h, &mut ikeys[pos0 * id..seen * id], batch);
+        for b in 0..batch {
+            let pos = pos0 + b;
+            let k = layer_norm(
+                &ikeys[pos * id..(pos + 1) * id],
+                &idx.k_norm_w,
+                &idx.k_norm_b,
+                1e-5,
+            );
+            ikeys[pos * id..(pos + 1) * id].copy_from_slice(&k);
+        }
+        idx.gate.matmul(h, &mut igates[pos0 * id..seen * id], batch);
+        let mut head_w = vec![0f32; batch * ih];
+        idx.wp.matmul(h, &mut head_w, batch);
+        let head_scale = 1.0 / (ih as f32).sqrt();
+        for w in &mut head_w {
+            *w *= head_scale;
+        }
+        glm_index_select(
+            &mut selected,
+            &iq,
+            ikeys,
+            igates,
+            &head_w,
+            &idx.ape,
+            seen,
+            pos0,
+            seen,
+            ih,
+            id,
+            pool,
+            cfg.index_topk,
+            cfg.index_kpool_tail,
+        );
+    } else {
+        // no indexer: every position up to the query itself is visible
+        width = seen;
+        selected = vec![0i32; batch * width];
+        for b in 0..batch {
+            for i in 0..=pos0 + b {
+                selected[b * width + i] = i as i32;
+            }
+        }
+    }
+    // attention in the latent space, over the selected positions only
+    let mut pooled = vec![0f32; batch * n_head * kv_lora];
+    let mut attended = vec![false; batch * n_head];
+    let mut score = vec![0f32; width];
+    let scale = 1.0 / (nope as f32).sqrt();
+    for b in 0..batch {
+        let chosen = &selected[b * width..(b + 1) * width];
+        for hh in 0..n_head {
+            let q = &absorbed[(b * n_head + hh) * kv_lora..][..kv_lora];
+            let pool = &mut pooled[(b * n_head + hh) * kv_lora..][..kv_lora];
+            let mut top = f32::NEG_INFINITY;
+            let mut used = 0;
+            for &at in chosen {
+                if at < 0 || at as usize >= seen {
+                    continue;
+                }
+                let c_j = &latent[at as usize * kv_lora..][..kv_lora];
+                score[used] = dot(q, c_j) * scale;
+                if score[used] > top {
+                    top = score[used];
+                }
+                used += 1;
+            }
+            attended[b * n_head + hh] = used > 0;
+            if used == 0 {
+                continue;
+            }
+            // the reference accumulates the softmax denominator in double
+            let mut total = 0f64;
+            for s in &mut score[..used] {
+                *s = (*s - top).exp();
+                total += *s as f64;
+            }
+            let mut slot = 0;
+            for &at in chosen {
+                if at < 0 || at as usize >= seen {
+                    continue;
+                }
+                let weight = (score[slot] as f64 / total) as f32;
+                slot += 1;
+                let c_j = &latent[at as usize * kv_lora..][..kv_lora];
+                for (p, &c) in pool.iter_mut().zip(c_j) {
+                    *p += weight * c;
+                }
+            }
+        }
+    }
+    let mut context = vec![0f32; batch * n_head * v_head];
+    for b in 0..batch {
+        for hh in 0..n_head {
+            if !attended[b * n_head + hh] {
+                continue;
+            }
+            let p = &pooled[(b * n_head + hh) * kv_lora..][..kv_lora];
+            let c = &mut context[(b * n_head + hh) * v_head..][..v_head];
+            for (j, o) in c.iter_mut().enumerate() {
+                let row = &m.v_b[(hh * v_head + j) * kv_lora..][..kv_lora];
+                *o = dot(row, p);
+            }
+        }
+    }
+    m.o.matmul(&context, out, batch);
 }
 
 #[cfg(test)]
@@ -9606,6 +10230,1118 @@ mod tests {
                 .map(|(n, dims, v)| (n.as_str(), dims.clone(), v.as_slice()))
                 .collect();
             write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    /// GLM-5.3 (glm5-next): a KDA layer and an MLA layer with the sparse
+    /// indexer, both wrapped in mHC, with clamped SwiGLU and unweighted
+    /// shared experts.
+    struct GlmMix {
+        f: Vec<f32>,
+        base: Vec<f32>,
+        scale: [f32; 3],
+    }
+
+    struct GlmLayer {
+        kda: bool,
+        attn_norm: Vec<f32>,
+        ffn_norm: Vec<f32>,
+        hc_attn: GlmMix,
+        hc_ffn: GlmMix,
+        // KDA
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        ga: Vec<f32>,
+        gb: Vec<f32>,
+        wo: Vec<f32>,
+        fa: Vec<f32>,
+        fb: Vec<f32>,
+        beta: Vec<f32>,
+        conv_q: Vec<f32>,
+        conv_k: Vec<f32>,
+        conv_v: Vec<f32>,
+        dt: Vec<f32>,
+        ssm_a: Vec<f32>,
+        onorm: Vec<f32>,
+        // MLA and its indexer
+        q_a: Vec<f32>,
+        q_a_norm: Vec<f32>,
+        q_b: Vec<f32>,
+        kv_a: Vec<f32>,
+        kv_a_norm: Vec<f32>,
+        k_b: Vec<f32>,
+        v_b: Vec<f32>,
+        mla_o: Vec<f32>,
+        iwq: Vec<f32>,
+        iwk: Vec<f32>,
+        iwp: Vec<f32>,
+        ikn_w: Vec<f32>,
+        ikn_b: Vec<f32>,
+        iape: Vec<f32>,
+        ikpg: Vec<f32>,
+        // FFN
+        router: Vec<f32>,
+        rbias: Vec<f32>,
+        sh_gate: Vec<f32>,
+        sh_up: Vec<f32>,
+        sh_down: Vec<f32>,
+        exp_gate: Vec<f32>,
+        exp_up: Vec<f32>,
+        exp_down: Vec<f32>,
+    }
+
+    struct GlmFixture {
+        e: usize,
+        vocab: usize,
+        n_layer: usize,
+        hc: usize,
+        hc_iters: usize,
+        hc_eps: f32,
+        nh: usize,
+        hd: usize,
+        k: usize,
+        heads: usize,
+        nope: usize,
+        vh: usize,
+        kvl: usize,
+        ql: usize,
+        ih: usize,
+        id: usize,
+        topk_index: usize,
+        kpool: usize,
+        tail: bool,
+        n_expert: usize,
+        topk: usize,
+        n_ff: usize,
+        n_shared: usize,
+        route_scale: f32,
+        swiglu_limit: f32,
+        gate_lb: f32,
+        eps: f32,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        layers: Vec<GlmLayer>,
+    }
+
+    impl GlmFixture {
+        fn new() -> Self {
+            let mut r = Lcg(0x6d1c_2f45);
+            let (e, vocab, n_layer) = (8, 6, 2);
+            let (nh, hd, k) = (2, 2, 2);
+            let (heads, nope, vh, kvl, ql) = (2, 4, 2, 3, 4);
+            let (ih, id, topk_index, kpool) = (2, 2, 4, 2);
+            let (n_expert, topk, n_ff, n_shared) = (3, 2, 4, 2);
+            let (hc, hc_iters, hc_eps) = (2, 2, 1e-6);
+            let width = nh * hd;
+            let mix_count = (2 + hc) * hc;
+            let layers = (0..n_layer)
+                .map(|li| {
+                    let kda = li == 0;
+                    let mix = |r: &mut Lcg| GlmMix {
+                        f: r.vec(mix_count * hc * e, 0.5),
+                        base: r.vec(mix_count, 0.5),
+                        scale: [1.0 + r.next(), 1.0 + r.next(), 1.0 + r.next()],
+                    };
+                    let hc_attn = mix(&mut r);
+                    let hc_ffn = mix(&mut r);
+                    GlmLayer {
+                        kda,
+                        attn_norm: r.unit(e),
+                        ffn_norm: r.unit(e),
+                        hc_attn,
+                        hc_ffn,
+                        wq: if kda {
+                            r.vec(width * e, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        wk: if kda {
+                            r.vec(width * e, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        wv: if kda {
+                            r.vec(width * e, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        ga: if kda { r.vec(hd * e, 1.0) } else { Vec::new() },
+                        gb: if kda {
+                            r.vec(width * hd, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        wo: if kda {
+                            r.vec(e * width, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        fa: if kda { r.vec(hd * e, 1.0) } else { Vec::new() },
+                        fb: if kda {
+                            r.vec(width * hd, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        beta: if kda { r.vec(nh * e, 1.0) } else { Vec::new() },
+                        conv_q: if kda {
+                            r.vec(width * k, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        conv_k: if kda {
+                            r.vec(width * k, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        conv_v: if kda {
+                            r.vec(width * k, 1.0)
+                        } else {
+                            Vec::new()
+                        },
+                        dt: if kda { r.vec(width, 1.0) } else { Vec::new() },
+                        // a real file stores -exp(A_log)
+                        ssm_a: if kda {
+                            r.vec(nh, 1.0).iter().map(|v| -v.abs() - 0.1).collect()
+                        } else {
+                            Vec::new()
+                        },
+                        onorm: if kda { r.unit(hd) } else { Vec::new() },
+                        q_a: if kda { Vec::new() } else { r.vec(ql * e, 1.0) },
+                        q_a_norm: if kda { Vec::new() } else { r.unit(ql) },
+                        q_b: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(heads * nope * ql, 1.0)
+                        },
+                        kv_a: if kda { Vec::new() } else { r.vec(kvl * e, 1.0) },
+                        kv_a_norm: if kda { Vec::new() } else { r.unit(kvl) },
+                        k_b: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(heads * kvl * nope, 1.0)
+                        },
+                        v_b: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(heads * vh * kvl, 1.0)
+                        },
+                        mla_o: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(e * heads * vh, 1.0)
+                        },
+                        iwq: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(ih * id * ql, 1.0)
+                        },
+                        iwk: if kda { Vec::new() } else { r.vec(id * e, 1.0) },
+                        iwp: if kda { Vec::new() } else { r.vec(ih * e, 1.0) },
+                        ikn_w: if kda { Vec::new() } else { r.unit(id) },
+                        ikn_b: if kda { Vec::new() } else { r.vec(id, 0.5) },
+                        iape: if kda {
+                            Vec::new()
+                        } else {
+                            r.vec(kpool * id, 0.5)
+                        },
+                        ikpg: if kda { Vec::new() } else { r.vec(id * e, 1.0) },
+                        router: r.vec(n_expert * e, 1.0),
+                        rbias: r.vec(n_expert, 0.5),
+                        sh_gate: r.vec(n_shared * n_ff * e, 1.0),
+                        sh_up: r.vec(n_shared * n_ff * e, 1.0),
+                        sh_down: r.vec(n_shared * e * n_ff, 1.0),
+                        exp_gate: r.vec(n_expert * n_ff * e, 1.0),
+                        exp_up: r.vec(n_expert * n_ff * e, 1.0),
+                        exp_down: r.vec(n_expert * e * n_ff, 1.0),
+                    }
+                })
+                .collect();
+            Self {
+                e,
+                vocab,
+                n_layer,
+                hc,
+                hc_iters,
+                hc_eps,
+                nh,
+                hd,
+                k,
+                heads,
+                nope,
+                vh,
+                kvl,
+                ql,
+                ih,
+                id,
+                topk_index,
+                kpool,
+                tail: true,
+                n_expert,
+                topk,
+                n_ff,
+                n_shared,
+                route_scale: 2.0,
+                swiglu_limit: 2.0,
+                gate_lb: -5.0,
+                eps: 1e-5,
+                embd: r.vec(vocab * e, 0.5),
+                out_norm: r.unit(e),
+                layers,
+            }
+        }
+    }
+
+    impl GlmFixture {
+        /// The mHC split: the pre and post stream weights and the `hc x hc`
+        /// combination matrix, Sinkhorn-normalized.
+        fn split_sinkhorn(&self, mixes: &[f32], mix: &GlmMix) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let (hc, eps) = (self.hc, self.hc_eps);
+            let mut pre = vec![0f32; hc];
+            let mut post = vec![0f32; hc];
+            let mut comb = vec![0f32; hc * hc];
+            for i in 0..hc {
+                pre[i] = sigmoid(mixes[i] * mix.scale[0] + mix.base[i]) + eps;
+                post[i] = 2.0 * sigmoid(mixes[hc + i] * mix.scale[1] + mix.base[hc + i]);
+            }
+            for row in 0..hc {
+                let mut maximum = f32::NEG_INFINITY;
+                for column in 0..hc {
+                    let index = 2 * hc + row * hc + column;
+                    comb[row * hc + column] = mixes[index] * mix.scale[2] + mix.base[index];
+                    maximum = maximum.max(comb[row * hc + column]);
+                }
+                let mut sum = 0f32;
+                for column in 0..hc {
+                    let value = (comb[row * hc + column] - maximum).exp();
+                    comb[row * hc + column] = value;
+                    sum += value;
+                }
+                for column in 0..hc {
+                    comb[row * hc + column] = comb[row * hc + column] / sum + eps;
+                }
+            }
+            // one column pass before the iterations, then a row pass and a
+            // column pass each time
+            for column in 0..hc {
+                let sum: f32 = (0..hc).map(|row| comb[row * hc + column]).sum();
+                for row in 0..hc {
+                    comb[row * hc + column] /= sum + eps;
+                }
+            }
+            for _ in 1..self.hc_iters {
+                for row in 0..hc {
+                    let sum: f32 = (0..hc).map(|column| comb[row * hc + column]).sum();
+                    for column in 0..hc {
+                        comb[row * hc + column] /= sum + eps;
+                    }
+                }
+                for column in 0..hc {
+                    let sum: f32 = (0..hc).map(|row| comb[row * hc + column]).sum();
+                    for row in 0..hc {
+                        comb[row * hc + column] /= sum + eps;
+                    }
+                }
+            }
+            (pre, post, comb)
+        }
+
+        fn hc_enter(&self, input: &[Vec<f32>], mix: &GlmMix) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+            let (hc, d) = (self.hc, self.e);
+            let flat: Vec<f32> = input.iter().flatten().copied().collect();
+            let mean_square: f32 = flat.iter().map(|v| v * v).sum();
+            let inverse_rms = 1.0 / (mean_square / flat.len() as f32 + self.eps).sqrt();
+            let mut mixes = vec![0f32; (2 + hc) * hc];
+            for (row, m) in mixes.iter_mut().enumerate() {
+                *m = dot(&mix.f[row * flat.len()..(row + 1) * flat.len()], &flat) * inverse_rms;
+            }
+            let (pre, post, comb) = self.split_sinkhorn(&mixes, mix);
+            let mut out = vec![0f32; d];
+            for (column, o) in out.iter_mut().enumerate() {
+                for (copy, &p) in pre.iter().enumerate() {
+                    *o += p * input[copy][column];
+                }
+            }
+            (out, post, comb)
+        }
+
+        fn hc_exit(
+            &self,
+            residual: &[Vec<f32>],
+            branch: &[f32],
+            post: &[f32],
+            comb: &[f32],
+        ) -> Vec<Vec<f32>> {
+            let (hc, d) = (self.hc, self.e);
+            (0..hc)
+                .map(|destination| {
+                    let mut out = vec![0f32; d];
+                    for (column, o) in out.iter_mut().enumerate() {
+                        for source in 0..hc {
+                            *o += comb[source * hc + destination] * residual[source][column];
+                        }
+                        *o += post[destination] * branch[column];
+                    }
+                    out
+                })
+                .collect()
+        }
+
+        fn kda(
+            &self,
+            l: &GlmLayer,
+            rec: &mut [f32],
+            ring: &mut [Vec<f32>; 3],
+            h: &[f32],
+        ) -> Vec<f32> {
+            let (hd, nh, k) = (self.hd, self.nh, self.k);
+            let width = nh * hd;
+            let mut q = matvec(&l.wq, h, width);
+            let mut kx = matvec(&l.wk, h, width);
+            let mut v = matvec(&l.wv, h, width);
+            let low = matvec(&l.ga, h, hd);
+            let gate = matvec(&l.gb, &low, width);
+            let low = matvec(&l.fa, h, hd);
+            let decay = matvec(&l.fb, &low, width);
+            let braw = matvec(&l.beta, h, nh);
+            let conv = |taps: &[f32], vec: &mut [f32], ring: &mut [f32]| {
+                for d in 0..width {
+                    let win = &mut ring[d * k..(d + 1) * k];
+                    win.rotate_left(1);
+                    win[k - 1] = vec[d];
+                    let mut acc = 0f32;
+                    for j in 0..k {
+                        acc += taps[d * k + j] * win[j];
+                    }
+                    vec[d] = silu(acc);
+                }
+            };
+            let [rq, rk, rv] = ring;
+            conv(&l.conv_q, &mut q, rq);
+            conv(&l.conv_k, &mut kx, rk);
+            conv(&l.conv_v, &mut v, rv);
+            let qscale = 1.0 / (hd as f32).sqrt();
+            let mut on = vec![0f32; width];
+            for hh in 0..nh {
+                let o = hh * hd;
+                let (mut sq, mut sk) = (0f32, 0f32);
+                for i in 0..hd {
+                    sq += q[o + i] * q[o + i];
+                    sk += kx[o + i] * kx[o + i];
+                }
+                sq = 1.0 / (sq + 1e-6).sqrt();
+                sk = 1.0 / (sk + 1e-6).sqrt();
+                let qn: Vec<f32> = (0..hd).map(|i| q[o + i] * sq * qscale).collect();
+                let kn: Vec<f32> = (0..hd).map(|i| kx[o + i] * sk).collect();
+                let alpha: Vec<f32> = (0..hd)
+                    .map(|i| {
+                        // the file stores ssm_a = -A, and the decay uses A
+                        (self.gate_lb * sigmoid(-l.ssm_a[hh] * (decay[o + i] + l.dt[o + i]))).exp()
+                    })
+                    .collect();
+                let beta = sigmoid(braw[hh]);
+                let s = &mut rec[hh * hd * hd..(hh + 1) * hd * hd];
+                let mut ks = vec![0f32; hd];
+                for i in 0..hd {
+                    for j in 0..hd {
+                        s[i * hd + j] *= alpha[i];
+                        ks[j] += kn[i] * s[i * hd + j];
+                    }
+                }
+                let vt: Vec<f32> = (0..hd).map(|j| (v[o + j] - ks[j]) * beta).collect();
+                let mut oh = vec![0f32; hd];
+                for i in 0..hd {
+                    for j in 0..hd {
+                        s[i * hd + j] += kn[i] * vt[j];
+                        oh[j] += qn[i] * s[i * hd + j];
+                    }
+                }
+                let ms: f32 = oh.iter().map(|x| x * x).sum();
+                let rr = 1.0 / (ms / hd as f32 + self.eps).sqrt();
+                for j in 0..hd {
+                    on[o + j] = oh[j] * rr * l.onorm[j] * sigmoid(gate[o + j]);
+                }
+            }
+            matvec(&l.wo, &on, self.e)
+        }
+
+        /// The sparse indexer for one query: pool the keys, score every pool
+        /// that ends before the query, keep the best ones and append the tail
+        /// pool. Unselected slots are -1.
+        fn index_select(
+            &self,
+            iq: &[f32],
+            head_w: &[f32],
+            keys: &[f32],
+            gates: &[f32],
+            ape: &[f32],
+            query: usize,
+        ) -> Vec<i32> {
+            let (ih, id, pool, topk) = (self.ih, self.id, self.kpool, self.topk_index);
+            let width = if self.tail { topk + pool - 1 } else { topk };
+            let sequence = query + 1;
+            let pools = sequence.div_ceil(pool);
+            let mut row = vec![-1i32; width];
+            let mut pooled = vec![0f32; pools * id];
+            for p in 0..pools {
+                let start = p * pool;
+                if start + pool > sequence {
+                    continue;
+                }
+                for d in 0..id {
+                    let logit = |j: usize| gates[(start + j) * id + d] + ape[j * id + d];
+                    let maximum = (0..pool).fold(f32::NEG_INFINITY, |m, j| m.max(logit(j)));
+                    let total: f32 = (0..pool).map(|j| (logit(j) - maximum).exp()).sum();
+                    let mut mixed = 0f32;
+                    for j in 0..pool {
+                        mixed += (logit(j) - maximum).exp() / total * keys[(start + j) * id + d];
+                    }
+                    pooled[p * id + d] = mixed;
+                }
+            }
+            let scale = 1.0 / (id as f32).sqrt();
+            let mut scores = vec![f32::NEG_INFINITY; pools];
+            for (p, score) in scores.iter_mut().enumerate() {
+                if (p + 1) * pool - 1 > query {
+                    continue;
+                }
+                let mut value = 0f32;
+                for hh in 0..ih {
+                    let d0 = dot(&iq[hh * id..(hh + 1) * id], &pooled[p * id..(p + 1) * id]);
+                    if d0 > 0.0 {
+                        value += head_w[hh] * d0 * scale;
+                    }
+                }
+                *score = value;
+            }
+            let mut taken = vec![false; pools];
+            for rank in 0..topk / pool {
+                let mut best = usize::MAX;
+                for p in 0..pools {
+                    if taken[p] || scores[p] == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    if best == usize::MAX || scores[p] > scores[best] {
+                        best = p;
+                    }
+                }
+                if best == usize::MAX {
+                    break;
+                }
+                taken[best] = true;
+                for j in 0..pool {
+                    row[rank * pool + j] = (best * pool + j) as i32;
+                }
+            }
+            if self.tail {
+                let tail = sequence % pool;
+                let tail_start = sequence - tail;
+                for j in 0..tail.min(pool - 1) {
+                    row[topk + j] = (tail_start + j) as i32;
+                }
+            }
+            row
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn mla(
+            &self,
+            l: &GlmLayer,
+            latent: &mut [f32],
+            keys: &mut [f32],
+            gates: &mut [f32],
+            h: &[f32],
+            pos: usize,
+        ) -> Vec<f32> {
+            let (heads, nope, vh, kvl, ih, id) =
+                (self.heads, self.nope, self.vh, self.kvl, self.ih, self.id);
+            let qr = rmsnorm(&matvec(&l.q_a, h, self.ql), &l.q_a_norm, self.eps);
+            let iq = matvec(&l.iwq, &qr, ih * id);
+            let q = matvec(&l.q_b, &qr, heads * nope);
+            let lat = rmsnorm(&matvec(&l.kv_a, h, kvl), &l.kv_a_norm, self.eps);
+            latent[pos * kvl..(pos + 1) * kvl].copy_from_slice(&lat);
+            // the indexer's key is layer-normalized with its own epsilon
+            let raw = matvec(&l.iwk, h, id);
+            let mean = raw.iter().sum::<f32>() / id as f32;
+            let variance = raw.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / id as f32;
+            let inverse = 1.0 / (variance + 1e-5).sqrt();
+            for (d, k) in raw.iter().enumerate() {
+                keys[pos * id + d] = (k - mean) * inverse * l.ikn_w[d] + l.ikn_b[d];
+            }
+            let gate_row = matvec(&l.ikpg, h, id);
+            gates[pos * id..(pos + 1) * id].copy_from_slice(&gate_row);
+            let head_w: Vec<f32> = matvec(&l.iwp, h, ih)
+                .iter()
+                .map(|v| v / (ih as f32).sqrt())
+                .collect();
+            let selected = self.index_select(&iq, &head_w, keys, gates, &l.iape, pos);
+            let seen = pos + 1;
+            let scale = 1.0 / (nope as f32).sqrt();
+            let mut context = vec![0f32; heads * vh];
+            for hh in 0..heads {
+                let mut qa = vec![0f32; kvl];
+                for d in 0..nope {
+                    for r in 0..kvl {
+                        qa[r] += q[hh * nope + d] * l.k_b[(hh * kvl + r) * nope + d];
+                    }
+                }
+                let mut scores = vec![0f32; selected.len()];
+                let mut used = 0;
+                let mut top = f32::NEG_INFINITY;
+                for &at in &selected {
+                    if at < 0 || at as usize >= seen {
+                        continue;
+                    }
+                    let at = at as usize;
+                    scores[used] = dot(&qa, &latent[at * kvl..(at + 1) * kvl]) * scale;
+                    top = top.max(scores[used]);
+                    used += 1;
+                }
+                if used == 0 {
+                    continue;
+                }
+                let mut total = 0f64;
+                for s in scores[..used].iter_mut() {
+                    *s = (*s - top).exp();
+                    total += *s as f64;
+                }
+                let mut pooled = vec![0f32; kvl];
+                let mut slot = 0;
+                for &at in &selected {
+                    if at < 0 || at as usize >= seen {
+                        continue;
+                    }
+                    let weight = (scores[slot] as f64 / total) as f32;
+                    slot += 1;
+                    for (c, p) in pooled.iter_mut().enumerate() {
+                        *p += weight * latent[at as usize * kvl + c];
+                    }
+                }
+                for j in 0..vh {
+                    let row = &l.v_b[(hh * vh + j) * kvl..(hh * vh + j + 1) * kvl];
+                    context[hh * vh + j] = dot(row, &pooled);
+                }
+            }
+            matvec(&l.mla_o, &context, self.e)
+        }
+
+        fn ffn(&self, l: &GlmLayer, h: &[f32]) -> Vec<f32> {
+            let (e, nff, ns, limit) = (self.e, self.n_ff, self.n_shared, self.swiglu_limit);
+            let act = |g: f32, u: f32| silu(g.min(limit)) * u.clamp(-limit, limit);
+            let logits: Vec<f32> = matvec(&l.router, h, self.n_expert)
+                .iter()
+                .map(|v| sigmoid(*v))
+                .collect();
+            let mut order: Vec<usize> = (0..self.n_expert).collect();
+            order.sort_unstable_by(|&a, &b| {
+                (logits[b] + l.rbias[b]).total_cmp(&(logits[a] + l.rbias[a]))
+            });
+            let chosen = &order[..self.topk];
+            let wsum: f32 = chosen.iter().map(|&x| logits[x]).sum();
+            let mut out = vec![0f32; e];
+            for &x in chosen {
+                let gate = matvec(&l.exp_gate[x * nff * e..(x + 1) * nff * e], h, nff);
+                let up = matvec(&l.exp_up[x * nff * e..(x + 1) * nff * e], h, nff);
+                let mid: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| act(g, u)).collect();
+                let down = matvec(&l.exp_down[x * e * nff..(x + 1) * e * nff], &mid, e);
+                let w = self.route_scale * logits[x] / wsum;
+                for (o, d) in out.iter_mut().zip(&down) {
+                    *o += w * d;
+                }
+            }
+            // the shared experts run unweighted, each one its own FFN
+            for j in 0..ns {
+                let gate = matvec(&l.sh_gate[j * nff * e..(j + 1) * nff * e], h, nff);
+                let up = matvec(&l.sh_up[j * nff * e..(j + 1) * nff * e], h, nff);
+                let mid: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| act(g, u)).collect();
+                let down = matvec(&l.sh_down[j * e * nff..(j + 1) * e * nff], &mid, e);
+                for (o, d) in out.iter_mut().zip(&down) {
+                    *o += d;
+                }
+            }
+            out
+        }
+
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let (d, hc) = (self.e, self.hc);
+            let n_ctx = 16;
+            let mut x: Vec<Vec<Vec<f32>>> = tokens
+                .iter()
+                .map(|&t| {
+                    let row = self.embd[t as usize * d..(t as usize + 1) * d].to_vec();
+                    vec![row; hc]
+                })
+                .collect();
+            let mut latent: Vec<Vec<f32>> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.kda {
+                        Vec::new()
+                    } else {
+                        vec![0f32; n_ctx * self.kvl]
+                    }
+                })
+                .collect();
+            let mut keys: Vec<Vec<f32>> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.kda {
+                        Vec::new()
+                    } else {
+                        vec![0f32; n_ctx * self.id]
+                    }
+                })
+                .collect();
+            let mut gates: Vec<Vec<f32>> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.kda {
+                        Vec::new()
+                    } else {
+                        vec![0f32; n_ctx * self.id]
+                    }
+                })
+                .collect();
+            let mut rec: Vec<Vec<f32>> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    if l.kda {
+                        vec![0f32; self.nh * self.hd * self.hd]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            let mut rings: Vec<[Vec<f32>; 3]> = self
+                .layers
+                .iter()
+                .map(|l| {
+                    let n = self.nh * self.hd * self.k;
+                    if l.kda {
+                        [vec![0f32; n], vec![0f32; n], vec![0f32; n]]
+                    } else {
+                        [Vec::new(), Vec::new(), Vec::new()]
+                    }
+                })
+                .collect();
+            for (li, l) in self.layers.iter().enumerate() {
+                for (b, row) in x.iter_mut().enumerate() {
+                    let (collapsed, post, comb) = self.hc_enter(row, &l.hc_attn);
+                    let normed = rmsnorm(&collapsed, &l.attn_norm, self.eps);
+                    let branch = if l.kda {
+                        self.kda(l, &mut rec[li], &mut rings[li], &normed)
+                    } else {
+                        self.mla(
+                            l,
+                            &mut latent[li],
+                            &mut keys[li],
+                            &mut gates[li],
+                            &normed,
+                            b,
+                        )
+                    };
+                    *row = self.hc_exit(row, &branch, &post, &comb);
+                }
+                for row in x.iter_mut() {
+                    let (collapsed, post, comb) = self.hc_enter(row, &l.hc_ffn);
+                    let normed = rmsnorm(&collapsed, &l.ffn_norm, self.eps);
+                    let branch = self.ffn(l, &normed);
+                    *row = self.hc_exit(row, &branch, &post, &comb);
+                }
+            }
+            // the streams collapse by an unweighted mean, then the head
+            // projects the last row
+            let last = &x[tokens.len() - 1];
+            let mut mean = vec![0f32; d];
+            for stream in last {
+                for (m, &v) in mean.iter_mut().zip(stream) {
+                    *m += v / hc as f32;
+                }
+            }
+            let normed = rmsnorm(&mean, &self.out_norm, self.eps);
+            matvec(&self.embd, &normed, self.vocab)
+        }
+    }
+
+    impl GlmFixture {
+        fn write_gguf(&self, path: &std::path::Path) {
+            let (e, hc, nh, hd, k) = (self.e, self.hc, self.nh, self.hd, self.k);
+            let (heads, nope, vh, kvl, ql) = (self.heads, self.nope, self.vh, self.kvl, self.ql);
+            let (ih, id, kpool, topk) = (self.ih, self.id, self.kpool, self.topk_index);
+            let (n_ff, n_shared, n_expert) = (self.n_ff, self.n_shared, self.n_expert);
+            let width = nh * hd;
+            let mix_count = (2 + hc) * hc;
+            let meta: Vec<(&str, MetaValue)> = vec![
+                (
+                    "general.architecture",
+                    MetaValue::String("glm5-next".into()),
+                ),
+                ("glm5-next.context_length", MetaValue::U32(16)),
+                ("glm5-next.embedding_length", MetaValue::U32(e as u32)),
+                ("glm5-next.block_count", MetaValue::U32(self.n_layer as u32)),
+                ("glm5-next.feed_forward_length", MetaValue::U32(n_ff as u32)),
+                (
+                    "glm5-next.expert_feed_forward_length",
+                    MetaValue::U32(n_ff as u32),
+                ),
+                ("glm5-next.expert_count", MetaValue::U32(n_expert as u32)),
+                (
+                    "glm5-next.expert_used_count",
+                    MetaValue::U32(self.topk as u32),
+                ),
+                (
+                    "glm5-next.expert_shared_count",
+                    MetaValue::U32(n_shared as u32),
+                ),
+                (
+                    "glm5-next.expert_weights_scale",
+                    MetaValue::F32(self.route_scale),
+                ),
+                ("glm5-next.attention.head_count", MetaValue::U32(nh as u32)),
+                (
+                    "glm5-next.attention.key_length",
+                    MetaValue::U32(nope as u32),
+                ),
+                (
+                    "glm5-next.attention.value_length",
+                    MetaValue::U32(vh as u32),
+                ),
+                (
+                    "glm5-next.attention.layer_norm_rms_epsilon",
+                    MetaValue::F32(self.eps),
+                ),
+                (
+                    "glm5-next.attention.kv_lora_rank",
+                    MetaValue::U32(kvl as u32),
+                ),
+                (
+                    "glm5-next.attention.key_length_mla",
+                    MetaValue::U32(nope as u32),
+                ),
+                (
+                    "glm5-next.attention.value_length_mla",
+                    MetaValue::U32(vh as u32),
+                ),
+                (
+                    "glm5-next.linear_attn.head_count",
+                    MetaValue::U32(nh as u32),
+                ),
+                ("glm5-next.linear_attn.head_dim", MetaValue::U32(hd as u32)),
+                (
+                    "glm5-next.linear_attn.conv_kernel",
+                    MetaValue::U32(k as u32),
+                ),
+                (
+                    "glm5-next.linear_attn.gate_lower_bound",
+                    MetaValue::F32(self.gate_lb),
+                ),
+                ("glm5-next.hc_mult", MetaValue::U32(hc as u32)),
+                ("glm5-next.hc_iters", MetaValue::U32(self.hc_iters as u32)),
+                ("glm5-next.hc_eps", MetaValue::F32(self.hc_eps)),
+                ("glm5-next.swiglu_limit", MetaValue::F32(self.swiglu_limit)),
+                ("glm5-next.index_topk", MetaValue::U32(topk as u32)),
+                ("glm5-next.index_nh", MetaValue::U32(ih as u32)),
+                ("glm5-next.index_hd", MetaValue::U32(id as u32)),
+                ("glm5-next.index_kpool", MetaValue::U32(kpool as u32)),
+                ("glm5-next.index_kpool_tail", MetaValue::Bool(self.tail)),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..self.vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                (
+                    "token_embd.weight".into(),
+                    vec![e as u64, self.vocab as u64],
+                    self.embd.clone(),
+                ),
+                (
+                    "output_norm.weight".into(),
+                    vec![e as u64],
+                    self.out_norm.clone(),
+                ),
+            ];
+            for (li, l) in self.layers.iter().enumerate() {
+                let p = |s: &str| format!("blk.{li}.{s}");
+                owned.push((p("attn_norm.weight"), vec![e as u64], l.attn_norm.clone()));
+                owned.push((p("ffn_norm.weight"), vec![e as u64], l.ffn_norm.clone()));
+                for (site, mix) in [("attn", &l.hc_attn), ("ffn", &l.hc_ffn)] {
+                    owned.push((
+                        p(&format!("hc_{site}_fn.weight")),
+                        vec![mix_count as u64, (hc * e) as u64],
+                        mix.f.clone(),
+                    ));
+                    owned.push((
+                        p(&format!("hc_{site}_base.weight")),
+                        vec![mix_count as u64],
+                        mix.base.clone(),
+                    ));
+                    owned.push((
+                        p(&format!("hc_{site}_scale.weight")),
+                        vec![3],
+                        mix.scale.to_vec(),
+                    ));
+                }
+                if l.kda {
+                    owned.push((
+                        p("attn_q.weight"),
+                        vec![e as u64, width as u64],
+                        l.wq.clone(),
+                    ));
+                    owned.push((
+                        p("attn_k.weight"),
+                        vec![e as u64, width as u64],
+                        l.wk.clone(),
+                    ));
+                    owned.push((
+                        p("attn_v.weight"),
+                        vec![e as u64, width as u64],
+                        l.wv.clone(),
+                    ));
+                    owned.push((p("ssm_g_a.weight"), vec![e as u64, hd as u64], l.ga.clone()));
+                    owned.push((
+                        p("ssm_g_b.weight"),
+                        vec![hd as u64, width as u64],
+                        l.gb.clone(),
+                    ));
+                    owned.push((
+                        p("attn_output.weight"),
+                        vec![width as u64, e as u64],
+                        l.wo.clone(),
+                    ));
+                    owned.push((p("ssm_f_a.weight"), vec![e as u64, hd as u64], l.fa.clone()));
+                    owned.push((
+                        p("ssm_f_b.weight"),
+                        vec![hd as u64, width as u64],
+                        l.fb.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_beta.weight"),
+                        vec![e as u64, nh as u64],
+                        l.beta.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_q.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_q.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_k.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_k.clone(),
+                    ));
+                    owned.push((
+                        p("ssm_conv1d_v.weight"),
+                        vec![k as u64, width as u64],
+                        l.conv_v.clone(),
+                    ));
+                    owned.push((p("ssm_dt.bias"), vec![width as u64], l.dt.clone()));
+                    owned.push((p("ssm_a"), vec![nh as u64], l.ssm_a.clone()));
+                    owned.push((p("ssm_norm.weight"), vec![hd as u64], l.onorm.clone()));
+                } else {
+                    owned.push((
+                        p("attn_q_a.weight"),
+                        vec![e as u64, ql as u64],
+                        l.q_a.clone(),
+                    ));
+                    owned.push((
+                        p("attn_q_a_norm.weight"),
+                        vec![ql as u64],
+                        l.q_a_norm.clone(),
+                    ));
+                    owned.push((
+                        p("attn_q_b.weight"),
+                        vec![ql as u64, (heads * nope) as u64],
+                        l.q_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_kv_a_mqa.weight"),
+                        vec![e as u64, kvl as u64],
+                        l.kv_a.clone(),
+                    ));
+                    owned.push((
+                        p("attn_kv_a_norm.weight"),
+                        vec![kvl as u64],
+                        l.kv_a_norm.clone(),
+                    ));
+                    owned.push((
+                        p("attn_k_b.weight"),
+                        vec![nope as u64, (heads * kvl) as u64],
+                        l.k_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_v_b.weight"),
+                        vec![kvl as u64, (heads * vh) as u64],
+                        l.v_b.clone(),
+                    ));
+                    owned.push((
+                        p("attn_output.weight"),
+                        vec![(heads * vh) as u64, e as u64],
+                        l.mla_o.clone(),
+                    ));
+                    owned.push((
+                        p("indexer.attn_q_b.weight"),
+                        vec![ql as u64, (ih * id) as u64],
+                        l.iwq.clone(),
+                    ));
+                    owned.push((
+                        p("indexer.attn_k.weight"),
+                        vec![e as u64, id as u64],
+                        l.iwk.clone(),
+                    ));
+                    owned.push((
+                        p("indexer.proj.weight"),
+                        vec![e as u64, ih as u64],
+                        l.iwp.clone(),
+                    ));
+                    owned.push((p("indexer.k_norm.weight"), vec![id as u64], l.ikn_w.clone()));
+                    owned.push((p("indexer.k_norm.bias"), vec![id as u64], l.ikn_b.clone()));
+                    owned.push((
+                        p("indexer_compressor_ape.weight"),
+                        vec![(kpool * id) as u64],
+                        l.iape.clone(),
+                    ));
+                    owned.push((
+                        p("indexer_compressor_gate.weight"),
+                        vec![e as u64, id as u64],
+                        l.ikpg.clone(),
+                    ));
+                }
+                owned.push((
+                    p("ffn_gate_inp.weight"),
+                    vec![e as u64, n_expert as u64],
+                    l.router.clone(),
+                ));
+                owned.push((
+                    p("exp_probs_b.bias"),
+                    vec![n_expert as u64],
+                    l.rbias.clone(),
+                ));
+                // [n_embd, n_ff, n_expert]: expert-major, then row, then column
+                for (name, src) in [("ffn_gate_exps", &l.exp_gate), ("ffn_up_exps", &l.exp_up)] {
+                    let mut packed = Vec::new();
+                    for x in 0..n_expert {
+                        for f in 0..n_ff {
+                            for i in 0..e {
+                                packed.push(src[x * n_ff * e + f * e + i]);
+                            }
+                        }
+                    }
+                    owned.push((
+                        p(&format!("{name}.weight")),
+                        vec![e as u64, n_ff as u64, n_expert as u64],
+                        packed,
+                    ));
+                }
+                // [n_ff, n_embd, n_expert]
+                let mut packed = Vec::new();
+                for x in 0..n_expert {
+                    for i in 0..e {
+                        for f in 0..n_ff {
+                            packed.push(l.exp_down[x * e * n_ff + i * n_ff + f]);
+                        }
+                    }
+                }
+                owned.push((
+                    p("ffn_down_exps.weight"),
+                    vec![n_ff as u64, e as u64, n_expert as u64],
+                    packed,
+                ));
+                owned.push((
+                    p("ffn_gate_shexp.weight"),
+                    vec![e as u64, (n_shared * n_ff) as u64],
+                    l.sh_gate.clone(),
+                ));
+                owned.push((
+                    p("ffn_up_shexp.weight"),
+                    vec![e as u64, (n_shared * n_ff) as u64],
+                    l.sh_up.clone(),
+                ));
+                owned.push((
+                    p("ffn_down_shexp.weight"),
+                    vec![n_ff as u64, (n_shared * e) as u64],
+                    l.sh_down.clone(),
+                ));
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(name, dims, data)| (name.as_str(), dims.clone(), data.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    /// What the GLM-5.3 end-to-end test pulls out of a loaded fixture: the
+    /// config, the batched logits, per-position logits, and the shared-expert
+    /// and indexer facts it asserts on.
+    type GlmLoaded = (MoeConfig, Vec<f32>, Vec<Vec<f32>>, usize, bool, bool);
+
+    #[test]
+    fn glm53_gguf_matches_a_reference_forward() {
+        let fixture = GlmFixture::new();
+        let path = std::env::temp_dir().join(format!("jxml-glm53-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<GlmLoaded> {
+            let mut model = MoeModel::load(&path)?;
+            let tokens = [5u32, 1, 4];
+            let logits = model.forward_tokens(&tokens)?;
+            // decode one token at a time too: every position then has to
+            // match, which the batched pass alone does not check (only its
+            // last row reaches the head)
+            let mut stepwise = MoeModel::load(&path)?;
+            let mut per_position = Vec::new();
+            for b in 0..tokens.len() {
+                per_position.push(stepwise.forward_tokens(&tokens[b..=b])?);
+            }
+            Ok((
+                model.cfg.clone(),
+                logits,
+                per_position,
+                model.layers[1].shared_experts.len(),
+                model.layers[1].indexer.is_some(),
+                model.layers[0].indexer.is_some(),
+            ))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (cfg, logits, per_position, shared, indexer_mla, indexer_kda) = result.unwrap();
+
+        assert_eq!(cfg.arch, "glm5-next");
+        assert!(cfg.glm53 && cfg.router_sigmoid && cfg.norm_topk);
+        assert_eq!(cfg.hc_mult, fixture.hc);
+        assert_eq!(cfg.n_shared, fixture.n_shared);
+        assert_eq!(cfg.swiglu_limit, fixture.swiglu_limit);
+        // the shared experts go through the multi-expert path, and only the
+        // MLA layer carries an indexer
+        assert_eq!(shared, fixture.n_shared);
+        assert!(indexer_mla);
+        assert!(!indexer_kda);
+
+        let want = fixture.forward(&[5, 1, 4]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+
+        let tokens = [5u32, 1, 4];
+        for (b, got) in per_position.iter().enumerate() {
+            let want = fixture.forward(&tokens[..=b]);
+            for (i, (a, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (a - w).abs() <= 1e-4 * w.abs().max(1.0),
+                    "position {b} logit {i}: {a} != {w}"
+                );
+            }
         }
     }
 
