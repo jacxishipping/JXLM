@@ -15,7 +15,7 @@ text with a BPE tokenizer and a sampler. No Python, no runtime, one binary.
 | Fused int8 dots | `Q4_0`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K` |
 | Sparse expert inference | done, with optional expert streaming from disk |
 | Tokenizer / sampler | done |
-| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), GLM-5.3 (mHC + sparse MLA/indexer + KDA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA), MiMo-V2, Inkling (tested on synthetic GGUFs) |
+| Architectures | OLMoE (validated on real weights), Qwen3, Qwen3-MoE, Qwen3.5/3.6, Flint, GLM-DSA (MLA), GLM-5.3 (mHC + sparse MLA/indexer + KDA), Mistral-Large4, LFM3, Muse Spark, Kimi K3 (AttnRes + KDA + MLA), MiMo-V2, Inkling and Inkling-2 (looped; tested on synthetic GGUFs) |
 | Batched prefill | done, with expert-grouped MoE |
 | GPU backends | not yet |
 
@@ -120,6 +120,13 @@ convolution state. The MoE ranks experts by `sigmoid(logit) + bias` and
 normalises the routed and shared weights together, the logits are divided by
 `logits_mup_width_multiplier`, and the embedding is RMS-normalised after
 lookup.
+
+Inkling-2 adds looped layers on top of that: the layers in
+`[loop_start, loop_end)` run `loop_passes` times, each pass with its own
+key/value and convolution state, and from the second pass every loop layer
+mixes in four messages (query, key, value, MLP) read from the previous pass's
+block states, gated by a learned down/filter/gain combination of the stream
+and the message.
 
 GLM-5.3 (`glm5-next`) alternates two attention kinds under hyper-connections
 (mHC): layers flagged full run sparse MLA with a DSA indexer, the rest run KDA

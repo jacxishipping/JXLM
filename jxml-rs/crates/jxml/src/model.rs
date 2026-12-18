@@ -539,8 +539,18 @@ impl MoeConfig {
             loop_rank,
             n_state,
             app_order: arch == "inkling2",
-            qk_clip: first_f(&["qk_clip_threshold", "attention.qk_clip"]).unwrap_or(0.0),
-            rel_clip: first_f(&["rel_clip_threshold", "attention.relative_clip"]).unwrap_or(0.0),
+            qk_clip: first_f(&[
+                "qk_l2_clip_threshold",
+                "qk_clip_threshold",
+                "attention.qk_clip",
+            ])
+            .unwrap_or(22.627416997969522),
+            rel_clip: first_f(&[
+                "rel_l2_clip_threshold",
+                "rel_clip_threshold",
+                "attention.relative_clip",
+            ])
+            .unwrap_or(8.0),
             res_block: first_u(&["n_layers_per_attn_res_block", "attn_res.block_size"]).unwrap_or(1),
             gate_cap: first_f(&["mlp_gate_softcap", "activation.situ_beta"]).unwrap_or(4.0),
             up_cap: first_f(&["mlp_up_softcap", "activation.situ_linear_beta"]).unwrap_or(25.0),
@@ -1207,6 +1217,31 @@ impl Ffn {
         }
     }
 
+    /// Like `forward_batch_act`, with a routed expert's global factors
+    /// `(gate, up, down)`: the stored rows are divided by them, so gate and
+    /// up are multiplied back before the activation and down after
+    /// (Inkling's quantized experts).
+    pub fn forward_batch_scaled(
+        &self,
+        xs: &[f32],
+        out: &mut [f32],
+        batch: usize,
+        situ: Option<(f32, f32)>,
+        (gs, us, ds): (f32, f32, f32),
+    ) -> io::Result<()> {
+        let act = move |g: f32, u: f32| match situ {
+            Some((b1, b2)) => situ_gate(gs * g, us * u, b1, b2),
+            None => silu(gs * g) * (us * u),
+        };
+        self.forward_batch_with(xs, out, batch, act)?;
+        if ds != 1.0 {
+            for o in out.iter_mut() {
+                *o *= ds;
+            }
+        }
+        Ok(())
+    }
+
     /// Like `forward_batch`, with GLM-5.3's clamped SwiGLU: the gate is
     /// capped from above and the up-projection is clamped to ±`limit`
     /// (neither has a floor).
@@ -1509,9 +1544,9 @@ pub struct Layer {
     /// Inkling-2's per-head sink logit: [n_head, n_embd] projection of the
     /// layer input, an extra softmax slot with no value
     pub sink_proj: Option<QMat>,
-    /// Inkling-2's L2 clip thresholds: [n_head, head_dim] of the queries and
-    /// [n_head, d_rel] of the relative-bias mix (a threshold of 0 leaves the
-    /// row unclipped)
+    /// Inkling-2's L2 clip scales: [n_head, head_dim] of the queries and
+    /// [n_head, d_rel] of the relative-bias mix, applied before the vector is
+    /// shrunk to the model-wide threshold
     pub q_clip: Vec<f32>,
     pub r_clip: Vec<f32>,
     /// Inkling-2's attention output gate: [n_head*head_dim, n_embd], applied
@@ -1531,9 +1566,24 @@ pub struct Layer {
     /// static ones on the global layers
     pub k_dyn: Option<QMat>,
     pub v_dyn: Option<QMat>,
+    /// scales of the dynamic taps: the folded GGUF stores them divided by
+    /// sqrt(2K+1) like the static ones
+    pub k_dyn_scale: f32,
+    pub v_dyn_scale: f32,
     /// Inkling-2's loop controllers, per site (attention, k, v, MLP):
     /// down [rank, 2*n_embd], forget [n_embd, rank] and gain [n_embd, rank]
     pub loop_ctrl: Vec<(QMat, QMat, QMat)>,
+    /// per-expert global scales the GGUF leaves out of the expert weights
+    pub expert_scales: Option<ExpertScales>,
+}
+
+/// A routed expert's global scale, one number an expert and a matrix
+/// (`ffn_*_exps.scale`): the quantized experts are stored divided by it, so
+/// gate and up are multiplied back before the activation and down after.
+pub struct ExpertScales {
+    pub gate: Vec<f32>,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
 }
 
 /// Latent mixture of experts: the experts read a projection of the layer
@@ -1580,6 +1630,10 @@ pub struct MoeModel {
     pub index_state: Vec<(Vec<f32>, Vec<f32>)>,
     /// AttnRes score vector of the output block (Kimi-K3)
     pub out_sw: Option<Vec<f32>>,
+    /// Inkling-2's output-block attention-residual query, [n_embd]
+    /// (`output_res_query.weight`, or `output_res_score.weight` in the
+    /// generation that named it a score)
+    pub out_res_q: Option<Vec<f32>>,
     /// Inkling-2's cross-pass message queries of the loop layers,
     /// [n_loop_layers * 4 * n_embd] in site order (q, k, v, MLP) per layer
     pub loop_msg_q: Vec<f32>,
@@ -1648,22 +1702,38 @@ fn load_experts(
     n_embd: usize,
     n_ff: usize,
 ) -> io::Result<Vec<QMat>> {
+    load_expert_rows(g, name, n_expert, n_embd, n_ff, n_ff, 0)
+}
+
+/// `load_experts` over rows `row_offset..row_offset + n_ff` of each expert's
+/// `n_ff_total` rows, for a tensor that fuses two matrices an expert
+/// (Inkling-2's gate|up plane).
+fn load_expert_rows(
+    g: &GgufFile,
+    name: &str,
+    n_expert: usize,
+    n_embd: usize,
+    n_ff: usize,
+    n_ff_total: usize,
+    row_offset: usize,
+) -> io::Result<Vec<QMat>> {
     let (info, raw) = g.read_tensor_raw(name)?;
     let dims = &info.dims;
-    if dims != &vec![n_embd as u64, n_ff as u64, n_expert as u64] {
+    if dims != &vec![n_embd as u64, n_ff_total as u64, n_expert as u64] {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{name}: dims {dims:?} != [{n_embd}, {n_ff}, {n_expert}]"),
+            format!("{name}: dims {dims:?} != [{n_embd}, {n_ff_total}, {n_expert}]"),
         ));
     }
     let row_bytes = info.ggml_type.row_bytes(n_embd);
-    let plane = row_bytes * n_ff;
+    let plane = row_bytes * n_ff_total;
+    let start = row_offset * row_bytes;
     Ok((0..n_expert)
         .map(|e| QMat {
             rows: n_ff,
             cols: n_embd,
             ty: info.ggml_type,
-            data: raw[e * plane..(e + 1) * plane].to_vec(),
+            data: raw[e * plane + start..e * plane + start + n_ff * row_bytes].to_vec(),
             row_bytes,
         })
         .collect())
@@ -1682,11 +1752,32 @@ fn stream_experts(
     cols: usize,
     rows: usize,
 ) -> io::Result<Vec<Weights>> {
+    stream_expert_rows(
+        g, name, kind, layer, store, n_expert, cols, rows, rows, 0,
+    )
+}
+
+/// `stream_experts` over rows `row_offset..row_offset + rows` of each
+/// expert's `rows_total` rows: two matrices of one fused tensor are separate
+/// keys over the same bytes, so each is paged in on its own.
+#[allow(clippy::too_many_arguments)]
+fn stream_expert_rows(
+    g: &GgufFile,
+    name: &str,
+    kind: ExpertKind,
+    layer: usize,
+    store: &Arc<ExpertStore>,
+    n_expert: usize,
+    cols: usize,
+    rows: usize,
+    rows_total: usize,
+    row_offset: usize,
+) -> io::Result<Vec<Weights>> {
     let info = g
         .tensor(name)
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("tensor {name}")))?;
     let dims = &info.dims;
-    let want = [cols as u64, rows as u64, n_expert as u64];
+    let want = [cols as u64, rows_total as u64, n_expert as u64];
     if dims.as_slice() != want {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1694,8 +1785,8 @@ fn stream_experts(
         ));
     }
     let row_bytes = info.ggml_type.row_bytes(cols);
-    let plane = (row_bytes * rows) as u64;
-    let base = g.data_start + info.offset;
+    let plane = (row_bytes * rows_total) as u64;
+    let base = g.data_start + info.offset + (row_offset * row_bytes) as u64;
     Ok((0..n_expert)
         .map(|e| {
             let loc = PlaneLoc {
@@ -1838,17 +1929,32 @@ impl MoeModel {
         for l in 0..n_layer {
             let p = |n: &str| format!("blk.{l}.{n}");
             let has_router = g.tensor(&p("ffn_gate_inp.weight")).is_some();
-            let has_experts = g.tensor(&p("ffn_gate_exps.weight")).is_some();
+            // Inkling-2's GGUFs fuse an expert's gate and up rows into one
+            // tensor, gate first, and store the experts divided by a global
+            // scale an expert (`ffn_*_exps.scale`).
+            let merged = g.tensor(&p("ffn_gate_up_exps.weight")).is_some();
+            let has_experts = merged || g.tensor(&p("ffn_gate_exps.weight")).is_some();
             if has_router != has_experts {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "layer {l}: ffn_gate_inp and ffn_gate_exps must come together \
+                        "layer {l}: ffn_gate_inp and the expert tensors must come together \
                          (router {}, experts {})",
                         has_router, has_experts
                     ),
                 ));
             }
+            // (tensor, rows an expert, first row of the half)
+            let gate_src = if merged {
+                ("ffn_gate_up_exps.weight", 2 * cfg.n_ff_exp, 0)
+            } else {
+                ("ffn_gate_exps.weight", cfg.n_ff_exp, 0)
+            };
+            let up_src = if merged {
+                ("ffn_gate_up_exps.weight", 2 * cfg.n_ff_exp, cfg.n_ff_exp)
+            } else {
+                ("ffn_up_exps.weight", cfg.n_ff_exp, 0)
+            };
             // Muse Spark's experts run on a projected latent, so their
             // input and output width is the latent's, not the model's.
             let latent_down = if g.tensor(&p("ffn_latent_down.weight")).is_some() {
@@ -1870,25 +1976,29 @@ impl MoeModel {
             let experts: Vec<Ffn> = if has_experts {
                 match &store {
                     Some(store) => {
-                        let gates = stream_experts(
+                        let gates = stream_expert_rows(
                             &g,
-                            &p("ffn_gate_exps.weight"),
+                            &p(gate_src.0),
                             ExpertKind::Gate,
                             l,
                             store,
                             cfg.n_expert,
                             expert_width,
                             cfg.n_ff_exp,
+                            gate_src.1,
+                            gate_src.2,
                         )?;
-                        let ups = stream_experts(
+                        let ups = stream_expert_rows(
                             &g,
-                            &p("ffn_up_exps.weight"),
+                            &p(up_src.0),
                             ExpertKind::Up,
                             l,
                             store,
                             cfg.n_expert,
                             expert_width,
                             cfg.n_ff_exp,
+                            up_src.1,
+                            up_src.2,
                         )?;
                         let downs = stream_experts(
                             &g,
@@ -1908,19 +2018,23 @@ impl MoeModel {
                             .collect()
                     }
                     None => {
-                        let gates = load_experts(
+                        let gates = load_expert_rows(
                             &g,
-                            &p("ffn_gate_exps.weight"),
+                            &p(gate_src.0),
                             cfg.n_expert,
                             expert_width,
                             cfg.n_ff_exp,
+                            gate_src.1,
+                            gate_src.2,
                         )?;
-                        let ups = load_experts(
+                        let ups = load_expert_rows(
                             &g,
-                            &p("ffn_up_exps.weight"),
+                            &p(up_src.0),
                             cfg.n_expert,
                             expert_width,
                             cfg.n_ff_exp,
+                            up_src.1,
+                            up_src.2,
                         )?;
                         let downs = load_experts(
                             &g,
@@ -1949,6 +2063,46 @@ impl MoeModel {
                     return Ok(None);
                 }
                 Ok(Some(load_tensor_f32(&g, &p(name))?.1))
+            };
+            // The routed experts' global scales, which their quantized rows
+            // lack: a fused gate|up tensor carries one tensor for both.
+            let expert_scales = if !has_experts {
+                None
+            } else {
+                let first = |names: &[&str]| -> io::Result<Option<Vec<f32>>> {
+                    for n in names {
+                        if let Some(v) = optional_vec(n)? {
+                            return Ok(Some(v));
+                        }
+                    }
+                    Ok(None)
+                };
+                let gate = first(&["ffn_gate_up_exps.scale", "ffn_gate_exps.scale"])?;
+                let up = first(&["ffn_gate_up_exps.scale", "ffn_up_exps.scale"])?;
+                let down = first(&["ffn_down_exps.scale"])?;
+                let check = |v: Option<Vec<f32>>, what: &str| -> io::Result<Vec<f32>> {
+                    match v {
+                        Some(v) if v.len() == cfg.n_expert => Ok(v),
+                        Some(v) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: {what}_exps.scale has {} entries, expected {}",
+                                v.len(),
+                                cfg.n_expert
+                            ),
+                        )),
+                        None => Ok(vec![1.0; cfg.n_expert]),
+                    }
+                };
+                if gate.is_none() && up.is_none() && down.is_none() {
+                    None
+                } else {
+                    Some(ExpertScales {
+                        gate: check(gate, "gate")?,
+                        up: check(up, "up")?,
+                        down: check(down, "down")?,
+                    })
+                }
             };
             let ffn_named = |gate: &str, up: &str, down: &str| -> io::Result<Option<Ffn>> {
                 if g.tensor(&p(gate)).is_none() {
@@ -2161,6 +2315,28 @@ impl MoeModel {
                         ));
                     }
                     Some(m.data)
+                } else if cfg.d_rel > 0
+                    && rel_ext > 0
+                    && g.tensor(&p("attn_rel_bias.weight")).is_some()
+                {
+                    // A later GGUF stores the bank transposed, [ext, d_rel].
+                    let m = load_mat(&g, &p("attn_rel_bias.weight"))?;
+                    if m.rows != rel_ext || m.cols != cfg.d_rel {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "layer {l}: attn_rel_bias is {}x{}, expected [{rel_ext}, {}]",
+                                m.rows, m.cols, cfg.d_rel
+                            ),
+                        ));
+                    }
+                    let mut t = vec![0f32; m.data.len()];
+                    for a in 0..rel_ext {
+                        for b in 0..cfg.d_rel {
+                            t[b * rel_ext + a] = m.data[a * cfg.d_rel + b];
+                        }
+                    }
+                    Some(t)
                 } else {
                     None
                 };
@@ -2171,11 +2347,105 @@ impl MoeModel {
             } else {
                 None
             };
-            // the short convolutions around the sub-layers (Inkling)
-            let k_conv = optional_vec("shortconv_k.weight")?;
-            let v_conv = optional_vec("shortconv_v.weight")?;
-            let attn_conv = optional_vec("shortconv_attn.weight")?;
-            let mlp_conv = optional_vec("shortconv_mlp.weight")?;
+            // The short convolutions around the sub-layers (Inkling). A GGUF
+            // folds Inkling-2's into the taps (residual and 1/sqrt(K+1)
+            // included, a global layer's static taps with 1/sqrt(2K+1)), and
+            // a later generation keeps them unfolded but stores a global
+            // layer's static taps in convolution order, [chans, K]. JXML
+            // holds a local layer's taps as [chans, K] with index j tapping
+            // lag K-1-j (what `sconv_rows` reads) and a global layer's
+            // static ones as [K, chans] lag-major (what `dsconv_rows`
+            // reads).
+            let kv_dim_l = attn_geom.map_or(cfg.n_head_kv * cfg.head_dim(), |a| {
+                a.n_head_kv * a.head_dim
+            });
+            let mut k_dyn_scale = 1.0f32;
+            let mut v_dyn_scale = 1.0f32;
+            let (k_conv, v_conv, attn_conv, mlp_conv) = if cfg.inkling2 {
+                let k = cfg.sconv_k;
+                let any = ["shortconv_k.weight", "attn_k_conv.weight", "shortconv_attn.weight"]
+                    .iter()
+                    .any(|n| g.tensor(&p(n)).is_some());
+                if any && k == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("layer {l}: short convolutions without a width"),
+                    ));
+                }
+                let sq = ((k + 1) as f32).sqrt();
+                let sq2 = ((2 * k + 1) as f32).sqrt();
+                // [chans, K] convolution order -> [K, chans] lag-major
+                let reorder = |w: &[f32], chans: usize| -> Vec<f32> {
+                    let mut o = vec![0f32; w.len()];
+                    for ch in 0..chans {
+                        for j in 0..k {
+                            o[j * chans + ch] = w[ch * k + (k - 1 - j)];
+                        }
+                    }
+                    o
+                };
+                let unfold = |w: &[f32]| -> Vec<f32> {
+                    w.iter()
+                        .enumerate()
+                        .map(|(i, &v)| v * sq - if i % k + 1 == k { 1.0 } else { 0.0 })
+                        .collect()
+                };
+                if g.tensor(&p("shortconv_attn.weight")).is_some() {
+                    // the folded generation: the dynamic taps are folded too
+                    if !sliding_layer {
+                        k_dyn_scale = sq2;
+                        v_dyn_scale = sq2;
+                    }
+                    let kv = |name: &str| -> io::Result<Option<Vec<f32>>> {
+                        Ok(optional_vec(name)?.map(|w| {
+                            if sliding_layer {
+                                unfold(&w)
+                            } else {
+                                // unfold lag-major: reorder, then the residual
+                                // falls on lag 0
+                                let mut o = reorder(&w, kv_dim_l);
+                                for v in o.iter_mut() {
+                                    *v *= sq2;
+                                }
+                                for v in o.iter_mut().take(kv_dim_l) {
+                                    *v -= 1.0;
+                                }
+                                o
+                            }
+                        }))
+                    };
+                    (
+                        kv("shortconv_k.weight")?,
+                        kv("shortconv_v.weight")?,
+                        optional_vec("shortconv_attn.weight")?.map(|w| unfold(&w)),
+                        optional_vec("shortconv_mlp.weight")?.map(|w| unfold(&w)),
+                    )
+                } else {
+                    // the later generation: taps as the checkpoint has them
+                    let st = |name: &str| -> io::Result<Option<Vec<f32>>> {
+                        Ok(optional_vec(name)?.map(|w| {
+                            if sliding_layer {
+                                w
+                            } else {
+                                reorder(&w, kv_dim_l)
+                            }
+                        }))
+                    };
+                    (
+                        st("attn_k_conv.weight")?,
+                        st("attn_v_conv.weight")?,
+                        optional_vec("attn_post_conv.weight")?,
+                        optional_vec("ffn_post_conv.weight")?,
+                    )
+                }
+            } else {
+                (
+                    optional_vec("shortconv_k.weight")?,
+                    optional_vec("shortconv_v.weight")?,
+                    optional_vec("shortconv_attn.weight")?,
+                    optional_vec("shortconv_mlp.weight")?,
+                )
+            };
             // Inkling-2's extras: input norms (global layers), the dynamic
             // key/value taps of a global layer's convolutions, the L2 clip
             // scales, the per-token sink projection, and the block-residual
@@ -2207,6 +2477,44 @@ impl MoeModel {
                 Some(w) => Some(w),
                 None => opt_qmat("shortconv_v_dyn.weight")?,
             };
+            // Inkling-2's loop controllers, one (down, forget, gain) per
+            // message site: attention, k, v and MLP. The later GGUF names
+            // them after the site, the earlier one after what they gate.
+            let mut loop_ctrl = Vec::new();
+            if cfg.inkling2 {
+                for (site, what) in [
+                    ("loop_q_ctrl_", "loop_attn_"),
+                    ("loop_k_ctrl_", "loop_k_"),
+                    ("loop_v_ctrl_", "loop_v_"),
+                    ("loop_ffn_ctrl_", "loop_mlp_"),
+                ] {
+                    let part = |name: &str| -> io::Result<Option<QMat>> {
+                        match opt_qmat(&format!("{site}{name}.weight"))? {
+                            Some(w) => Ok(Some(w)),
+                            None => opt_qmat(&format!("{what}{name}.weight")),
+                        }
+                    };
+                    if let (Some(d), Some(f), Some(gain)) =
+                        (part("down")?, part("forget")?, part("gain")?)
+                    {
+                        if d.cols != 2 * cfg.n_embd
+                            || f.rows != cfg.n_embd
+                            || gain.rows != cfg.n_embd
+                            || f.cols != d.rows
+                            || gain.cols != d.rows
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "layer {l}: {site}* is down {}x{}, forget {}x{}, gain {}x{}",
+                                    d.rows, d.cols, f.rows, f.cols, gain.rows, gain.cols
+                                ),
+                            ));
+                        }
+                        loop_ctrl.push((d, f, gain));
+                    }
+                }
+            }
             let attn_res_q = match optional_vec("attn_res_query.weight")? {
                 Some(q) => Some(q),
                 None => optional_vec("attn_res_score.weight")?,
@@ -3153,7 +3461,10 @@ impl MoeModel {
                 mlp_res_q,
                 k_dyn,
                 v_dyn,
-                loop_ctrl: Vec::new(),
+                k_dyn_scale,
+                v_dyn_scale,
+                loop_ctrl,
+                expert_scales,
                 dense_scale,
                 router_gscale,
                 shared_experts,
@@ -3263,7 +3574,6 @@ impl MoeModel {
             },
             output,
             kv,
-            cfg,
             pos: 0,
             conv,
             dn_rec,
@@ -3272,11 +3582,23 @@ impl MoeModel {
                 Some(_) => Some(load_tensor_f32(&g, "output_res_score.weight")?.1),
                 None => None,
             },
+            out_res_q: if cfg.inkling2 {
+                if g.tensor("output_res_query.weight").is_some() {
+                    Some(load_tensor_f32(&g, "output_res_query.weight")?.1)
+                } else if g.tensor("output_res_score.weight").is_some() {
+                    Some(load_tensor_f32(&g, "output_res_score.weight")?.1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            },
             loop_msg_q: match g.tensor("loop_msg_query.weight") {
                 Some(_) => load_tensor_f32(&g, "loop_msg_query.weight")?.1,
                 None => Vec::new(),
             },
             store,
+            cfg,
         })
     }
 
@@ -3311,6 +3633,12 @@ impl MoeModel {
         // no final scaling of the logits
         if self.cfg.glm53 {
             return self.forward_glm53(tokens);
+        }
+        // Inkling-2 runs its own stack too: block attention residuals, a
+        // weight-shared layer loop with cross-pass messages and dynamic K/V
+        // short convolutions
+        if self.cfg.inkling2 {
+            return self.forward_inkling2(tokens);
         }
         let n_embd = self.cfg.n_embd;
         let n_head = self.cfg.n_head;
@@ -3979,6 +4307,513 @@ impl MoeModel {
         Ok(logits)
     }
 
+    /// Inkling-2's forward: block attention residuals around every sub-layer,
+    /// a weight-shared layer loop whose later passes are steered by cross-pass
+    /// messages, and K/V short convolutions that turn dynamic on global
+    /// layers. Layers are indexed by weight (`li`), while the cache, the
+    /// convolutions and the block states belong to the state layer
+    /// `cfg.state_layer(pass, li)`.
+    fn forward_inkling2(&mut self, tokens: &[u32]) -> io::Result<Vec<f32>> {
+        let d = self.cfg.n_embd;
+        let eps = self.cfg.rms_eps;
+        let rows = tokens.len();
+        assert!(rows > 0, "empty token batch");
+        let pos0 = self.pos;
+        assert!(
+            pos0 + rows <= self.cfg.n_ctx,
+            "context overflow: {} >= {}",
+            pos0 + rows,
+            self.cfg.n_ctx
+        );
+        let mut x = vec![0f32; rows * d];
+        for (b, &t) in tokens.iter().enumerate() {
+            let t = t as usize;
+            x[b * d..(b + 1) * d].copy_from_slice(&self.token_embd.data[t * d..(t + 1) * d]);
+        }
+        // the embedding norm, only when the checkpoint carries its weight
+        if let Some(w) = &self.embed_norm_w {
+            for b in 0..rows {
+                let r = rmsnorm(&x[b * d..(b + 1) * d], w, eps);
+                x[b * d..(b + 1) * d].copy_from_slice(&r);
+            }
+        }
+
+        let layers = self.layers.len();
+        let passes = self.cfg.loop_passes.max(1);
+        let looping = passes > 1;
+        let ls = if looping { self.cfg.loop_start.min(layers) } else { layers };
+        let le = if looping { self.cfg.loop_end.clamp(ls, layers) } else { layers };
+
+        let mut blocks: Vec<Vec<f32>> = Vec::new();
+        for i in 0..ls {
+            self.ink2_layer(i, i, &mut x, &mut blocks, None, rows, pos0)?;
+        }
+        let pre = x.clone();
+        let pre_b = blocks.len();
+        let mut xprev = Vec::new();
+        for p in 0..passes {
+            let mut prevb: Vec<Vec<f32>> = Vec::new();
+            if p > 0 {
+                // the states the previous pass left behind, minus the one the
+                // pass started from, read against that pass's output
+                prevb = blocks.split_off(pre_b);
+                if !prevb.is_empty() {
+                    prevb.remove(0);
+                }
+                xprev = std::mem::replace(&mut x, pre.clone());
+            }
+            for i in ls..le {
+                let mut msg: Option<Vec<Vec<f32>>> = None;
+                if p > 0 {
+                    let base = (i - ls) * 4 * d;
+                    if self.loop_msg_q.len() >= base + 4 * d {
+                        let qs = &self.loop_msg_q[base..base + 4 * d];
+                        let mut mbuf: Vec<Vec<f32>> = vec![Vec::new(); 4];
+                        ink2_attn_res(qs, 4, &prevb, prevb.len(), &xprev, d, rows, &mut mbuf);
+                        msg = Some(mbuf);
+                    }
+                }
+                let v = self.cfg.state_layer(p, i);
+                self.ink2_layer(i, v, &mut x, &mut blocks, msg.as_deref(), rows, pos0)?;
+            }
+        }
+        for i in le..layers {
+            self.ink2_layer(i, i, &mut x, &mut blocks, None, rows, pos0)?;
+        }
+        if let Some(oq) = &self.out_res_q {
+            let mut outs = vec![Vec::new()];
+            ink2_attn_res(oq, 1, &blocks, blocks.len(), &x, d, rows, &mut outs);
+            x = std::mem::take(&mut outs[0]);
+        }
+
+        let last = x[(rows - 1) * d..].to_vec();
+        let mut h = rmsnorm(&last, &self.output_norm, eps);
+        if self.cfg.mup != 1.0 {
+            for v in &mut h {
+                *v /= self.cfg.mup;
+            }
+        }
+        let mut logits = vec![0f32; self.output.rows];
+        self.output.matvec(&h, &mut logits);
+        if self.cfg.logit_scale != 1.0 {
+            for l in &mut logits {
+                *l *= self.cfg.logit_scale;
+            }
+        }
+        if self.cfg.logit_softcap > 0.0 {
+            let cap = self.cfg.logit_softcap;
+            for l in &mut logits {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+        self.pos += rows;
+        Ok(logits)
+    }
+
+    /// One Inkling-2 layer: the block attention residual, the cross-pass
+    /// message gates, attention, the block bookkeeping and the MLP, each
+    /// sub-layer wrapped in its own residual mix.
+    fn ink2_layer(
+        &mut self,
+        li: usize,
+        v: usize,
+        x: &mut [f32],
+        blocks: &mut Vec<Vec<f32>>,
+        msg: Option<&[Vec<f32>]>,
+        rows: usize,
+        pos0: usize,
+    ) -> io::Result<()> {
+        let d = self.cfg.n_embd;
+        let eps = self.cfg.rms_eps;
+        let kk = self.cfg.sconv_k;
+        let n = rows * d;
+        let blk = self.cfg.res_block.max(1);
+        let local = self.layers[li].window.is_some();
+
+        // the attention input: this stream mixed with the block states
+        let mut iq = x.to_vec();
+        let mut ik = x.to_vec();
+        let mut iv = x.to_vec();
+        if let Some(aq) = &self.layers[li].attn_res_q {
+            let nq = aq.len() / d;
+            let mut outs: Vec<Vec<f32>> = vec![Vec::new(); nq];
+            ink2_attn_res(aq, nq, blocks, blocks.len(), x, d, rows, &mut outs);
+            iq = std::mem::take(&mut outs[0]);
+            if local {
+                ik = iq.clone();
+                iv = iq.clone();
+            } else {
+                if nq > 1 {
+                    ik = std::mem::take(&mut outs[1]);
+                }
+                if nq > 2 {
+                    iv = std::mem::take(&mut outs[2]);
+                }
+            }
+        }
+        // a later pass: each input is blended with its cross-pass message
+        if let Some(msg) = msg {
+            let ctrl = &self.layers[li].loop_ctrl;
+            if let (Some((w, f, g)), Some(m)) = (ctrl.get(1), msg.get(1)) {
+                let mut nk = vec![0f32; n];
+                ink2_loop_gate(w, f, g, &ik, m, &mut nk, rows, eps);
+                ik = nk;
+            }
+            if let (Some((w, f, g)), Some(m)) = (ctrl.get(2), msg.get(2)) {
+                let mut nv = vec![0f32; n];
+                ink2_loop_gate(w, f, g, &iv, m, &mut nv, rows, eps);
+                iv = nv;
+            }
+            if let (Some((w, f, g)), Some(m)) = (ctrl.get(0), msg.get(0)) {
+                let mut nq = vec![0f32; n];
+                ink2_loop_gate(w, f, g, &iq, m, &mut nq, rows, eps);
+                iq = nq;
+            }
+        }
+        // the input norms: one weight on a sliding layer's first pass, the
+        // q/k/v ones on a global layer or a later pass
+        let mut nq = vec![0f32; n];
+        let mut nk = vec![0f32; n];
+        let mut nv = vec![0f32; n];
+        {
+            let layer = &self.layers[li];
+            if local && msg.is_none() {
+                for s in 0..rows {
+                    let r = rmsnorm(&iq[s * d..(s + 1) * d], &layer.attn_norm, eps);
+                    nq[s * d..(s + 1) * d].copy_from_slice(&r);
+                }
+                nk.copy_from_slice(&nq);
+                nv.copy_from_slice(&nq);
+            } else {
+                let gq = if local {
+                    &layer.attn_norm
+                } else {
+                    layer.q_in_norm.as_ref().unwrap_or(&layer.attn_norm)
+                };
+                let gk = if local {
+                    &layer.attn_norm
+                } else {
+                    layer.k_in_norm.as_ref().unwrap_or(&layer.attn_norm)
+                };
+                let gv = if local {
+                    &layer.attn_norm
+                } else {
+                    layer.v_in_norm.as_ref().unwrap_or(&layer.attn_norm)
+                };
+                for s in 0..rows {
+                    let r = rmsnorm(&iq[s * d..(s + 1) * d], gq, eps);
+                    nq[s * d..(s + 1) * d].copy_from_slice(&r);
+                    let r = rmsnorm(&ik[s * d..(s + 1) * d], gk, eps);
+                    nk[s * d..(s + 1) * d].copy_from_slice(&r);
+                    let r = rmsnorm(&iv[s * d..(s + 1) * d], gv, eps);
+                    nv[s * d..(s + 1) * d].copy_from_slice(&r);
+                }
+            }
+        }
+
+        let mut a = vec![0f32; n];
+        self.ink2_attention(li, v, &nq, &nk, &nv, rows, pos0, &mut a)?;
+        // the attention-output convolution
+        if self.layers[li].attn_conv.is_some() {
+            let sc = ((kk + 1) as f32).sqrt();
+            let layer = &self.layers[li];
+            let off = ink_conv_offsets(layer, d);
+            let taps = layer.attn_conv.as_deref().unwrap();
+            sconv_rows(&mut a, d, taps, &mut self.conv[v][off[2]..off[3]], rows);
+            for j in a.iter_mut() {
+                *j /= sc;
+            }
+        }
+        // the first layer of a block starts a new block state; the rest add
+        // their attention output onto the running stream
+        let mut res = vec![0f32; n];
+        if li % blk == 0 {
+            blocks.push(x.to_vec());
+            res.copy_from_slice(&a);
+        } else {
+            for j in 0..n {
+                res[j] = x[j] + a[j];
+            }
+        }
+
+        // the MLP input: the block mix of the residual stream, then its message
+        let mut mo = res.clone();
+        if let Some(mq) = &self.layers[li].mlp_res_q {
+            let mut outs = vec![Vec::new()];
+            ink2_attn_res(mq, 1, blocks, blocks.len(), &res, d, rows, &mut outs);
+            mo = std::mem::take(&mut outs[0]);
+        }
+        if let Some(msg) = msg {
+            if let (Some((w, f, g)), Some(m)) = (self.layers[li].loop_ctrl.get(3), msg.get(3)) {
+                let mut gated = vec![0f32; n];
+                ink2_loop_gate(w, f, g, &mo, m, &mut gated, rows, eps);
+                mo = gated;
+            }
+        }
+        let mut hn = vec![0f32; n];
+        {
+            let layer = &self.layers[li];
+            for s in 0..rows {
+                let r = rmsnorm(&mo[s * d..(s + 1) * d], &layer.ffn_norm, eps);
+                hn[s * d..(s + 1) * d].copy_from_slice(&r);
+            }
+        }
+        let mut mo = self.ffn_body(&self.layers[li], &hn, rows)?;
+        // the MLP-output convolution, then the residual add
+        if self.layers[li].mlp_conv.is_some() {
+            let sc = ((kk + 1) as f32).sqrt();
+            let layer = &self.layers[li];
+            let off = ink_conv_offsets(layer, d);
+            let taps = layer.mlp_conv.as_deref().unwrap();
+            sconv_rows(&mut mo, d, taps, &mut self.conv[v][off[3]..off[4]], rows);
+            for j in mo.iter_mut() {
+                *j /= sc;
+            }
+        }
+        for j in 0..n {
+            x[j] = res[j] + mo[j];
+        }
+        Ok(())
+    }
+
+    /// Inkling-2's attention: the q, k and v projections of three inputs, the
+    /// K/V short convolutions (static on a sliding layer, static plus dynamic
+    /// on a global one), the L2 clips, the value norm, the sink-logit softmax
+    /// over the window with the relative-position bias and the log-length
+    /// scale, the sigmoid output gate and `wo`.
+    #[allow(clippy::too_many_arguments)]
+    fn ink2_attention(
+        &mut self,
+        li: usize,
+        v: usize,
+        xq: &[f32],
+        xk: &[f32],
+        xv: &[f32],
+        rows: usize,
+        pos0: usize,
+        out: &mut [f32],
+    ) -> io::Result<()> {
+        let d = self.cfg.n_embd;
+        let eps = self.cfg.rms_eps;
+        let (qk_clip, rel_clip) = (self.cfg.qk_clip, self.cfg.rel_clip);
+        let dr = self.cfg.d_rel;
+        let kk = self.cfg.sconv_k;
+        let (log_floor, log_alpha) = (self.cfg.log_floor, self.cfg.log_alpha);
+        let (nh, nkv, hd, vhd) = match self.layers[li].attn_geom {
+            Some(g) => (g.n_head, g.n_head_kv, g.head_dim, g.v_head_dim),
+            None => (
+                self.cfg.n_head,
+                self.cfg.n_head_kv,
+                self.cfg.head_dim(),
+                self.cfg.v_head_dim(),
+            ),
+        };
+        let group = (nh / nkv.max(1)).max(1);
+        let qdim = nh * hd;
+        let kdim = nkv * hd;
+        let vdim = nkv * vhd;
+        let local = self.layers[li].window.is_some();
+        let ext = self
+            .layers
+            .get(li)
+            .and_then(|l| l.rel_bank.as_ref())
+            .map_or(0, |b| b.len() / dr.max(1));
+
+        let mut q = vec![0f32; rows * qdim];
+        let mut k = vec![0f32; rows * kdim];
+        let mut vv = vec![0f32; rows * vdim];
+        let mut rr = vec![0f32; rows * nh * dr];
+        let mut sk = vec![0f32; rows * nh];
+        let mut gt: Option<Vec<f32>> = None;
+        {
+            let layer = &self.layers[li];
+            layer.wq.matmul(xq, &mut q, rows);
+            layer.wk.matmul(xk, &mut k, rows);
+            layer.wv.matmul(xv, &mut vv, rows);
+            if let Some(rp) = &layer.rel_proj {
+                rp.matmul(xq, &mut rr, rows);
+            }
+            if let Some(gp) = &layer.gate_proj {
+                let mut g = vec![0f32; rows * qdim];
+                gp.matmul(xq, &mut g, rows);
+                gt = Some(g);
+            }
+            if let Some(sp) = &layer.sink_proj {
+                sp.matmul(xq, &mut sk, rows);
+            }
+        }
+
+        // the K/V short convolutions
+        {
+            let layer = &self.layers[li];
+            let off = ink_conv_offsets(layer, d);
+            let ring = &mut self.conv[v];
+            let (rk, rest) = ring.split_at_mut(off[1]);
+            let (rv, _) = rest.split_at_mut(off[2] - off[1]);
+            if local {
+                if let Some(taps) = &layer.k_conv {
+                    sconv_rows(&mut k, kdim, taps, rk, rows);
+                }
+                if let Some(taps) = &layer.v_conv {
+                    sconv_rows(&mut vv, vdim, taps, rv, rows);
+                }
+                let sc = ((kk + 1) as f32).sqrt();
+                for j in k.iter_mut().chain(vv.iter_mut()) {
+                    *j /= sc;
+                }
+            } else {
+                let mut dk = vec![0f32; rows * kdim * kk];
+                let mut dv = vec![0f32; rows * vdim * kk];
+                if let Some(w) = &layer.k_dyn {
+                    w.matmul(xk, &mut dk, rows);
+                }
+                if let Some(w) = &layer.v_dyn {
+                    w.matmul(xv, &mut dv, rows);
+                }
+                for j in dk.iter_mut() {
+                    *j *= layer.k_dyn_scale;
+                }
+                for j in dv.iter_mut() {
+                    *j *= layer.v_dyn_scale;
+                }
+                if let Some(stat) = &layer.k_conv {
+                    dsconv_rows(&mut k, kdim, hd, stat, &dk, rk, rows, kk);
+                }
+                if let Some(stat) = &layer.v_conv {
+                    dsconv_rows(&mut vv, vdim, vhd, stat, &dv, rv, rows, kk);
+                }
+            }
+        }
+
+        // the L2 clips (with their per-head scales) and the value norm
+        {
+            let layer = &self.layers[li];
+            let qc = if layer.q_clip.is_empty() {
+                None
+            } else {
+                Some(&layer.q_clip[..])
+            };
+            let rc = if layer.r_clip.is_empty() {
+                None
+            } else {
+                Some(&layer.r_clip[..])
+            };
+            for s in 0..rows {
+                for h in 0..nh {
+                    let qs = &mut q[s * qdim + h * hd..s * qdim + (h + 1) * hd];
+                    ink2_l2clip(qs, qc.map(|c| &c[h * hd..(h + 1) * hd]), qk_clip);
+                    if dr > 0 {
+                        let rs = &mut rr[s * nh * dr + h * dr..(s * nh + h + 1) * dr];
+                        ink2_l2clip(rs, rc.map(|c| &c[h * dr..(h + 1) * dr]), rel_clip);
+                    }
+                }
+                for h in 0..nkv {
+                    ink2_l2clip(&mut k[s * kdim + h * hd..s * kdim + (h + 1) * hd], None, qk_clip);
+                    let lo = s * vdim + h * vhd;
+                    let u = ink2_unorm(&vv[lo..lo + vhd], eps);
+                    vv[lo..lo + vhd].copy_from_slice(&u);
+                }
+            }
+        }
+        for s in 0..rows {
+            let p = pos0 + s;
+            self.kv[v].0[p * kdim..(p + 1) * kdim].copy_from_slice(&k[s * kdim..(s + 1) * kdim]);
+            self.kv[v].1[p * vdim..(p + 1) * vdim]
+                .copy_from_slice(&vv[s * vdim..(s + 1) * vdim]);
+        }
+
+        let mut ctx = vec![0f32; rows * qdim];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let window = self.layers[li].window;
+        let bank = self.layers[li].rel_bank.as_deref();
+        let kcache = &self.kv[v].0;
+        let vcache = &self.kv[v].1;
+        {
+            use rayon::prelude::*;
+            ctx.par_chunks_mut(qdim.max(1)).enumerate().for_each(|(s, cr)| {
+                let qpos = pos0 + s;
+                let t0 = match window {
+                    Some(w) if qpos + 1 > w => qpos + 1 - w,
+                    _ => 0,
+                };
+                let tb = pos0.max(t0);
+                let n_att = qpos - t0 + 1;
+                let tau = if window.is_some() || log_floor == 0.0 {
+                    1.0
+                } else {
+                    let en = (qpos + 1) as f32 / log_floor;
+                    if en > 1.0 {
+                        1.0 + log_alpha * en.ln()
+                    } else {
+                        1.0
+                    }
+                };
+                let mut sc = vec![0f32; n_att];
+                for h in 0..nh {
+                    let g = h / group;
+                    let qv = &q[s * qdim + h * hd..s * qdim + (h + 1) * hd];
+                    let mut rl = vec![0f32; ext];
+                    if let Some(bank) = bank {
+                        let rv = &rr[s * nh * dr + h * dr..(s * nh + h + 1) * dr];
+                        for (e, r) in rl.iter_mut().enumerate() {
+                            let mut acc = 0f32;
+                            for (dd, &rvd) in rv.iter().enumerate() {
+                                acc += rvd * bank[dd * ext + e];
+                            }
+                            *r = acc;
+                        }
+                    }
+                    let sink = sk[s * nh + h];
+                    let mut mx = sink;
+                    for t in t0..=qpos {
+                        let o = t * kdim + g * hd;
+                        let kr = if t < tb {
+                            &kcache[o..o + hd]
+                        } else {
+                            &k[(t - pos0) * kdim + g * hd..(t - pos0) * kdim + g * hd + hd]
+                        };
+                        let mut dt = 0f32;
+                        for dd in 0..hd {
+                            dt += qv[dd] * kr[dd];
+                        }
+                        let dist = qpos - t;
+                        let lg = tau * (dt * scale + if dist < ext { rl[dist] } else { 0.0 });
+                        sc[t - t0] = lg;
+                        if lg > mx {
+                            mx = lg;
+                        }
+                    }
+                    let mut den = (sink - mx).exp();
+                    for j in 0..n_att {
+                        sc[j] = (sc[j] - mx).exp();
+                        den += sc[j];
+                    }
+                    let cx = &mut cr[h * hd..(h + 1) * hd];
+                    for j in 0..n_att {
+                        let t = t0 + j;
+                        let a = sc[j] / den;
+                        let o = t * vdim + g * vhd;
+                        let vr = if t < tb {
+                            &vcache[o..o + vhd]
+                        } else {
+                            &vv[(t - pos0) * vdim + g * vhd..(t - pos0) * vdim + g * vhd + vhd]
+                        };
+                        for dd in 0..vhd.min(hd) {
+                            cx[dd] += a * vr[dd];
+                        }
+                    }
+                    if let Some(gate) = &gt {
+                        for dd in 0..hd {
+                            cx[dd] *= sigmoid(gate[s * qdim + h * hd + dd]);
+                        }
+                    }
+                }
+            });
+        }
+        self.layers[li].wo.matmul(&ctx, out, rows);
+        Ok(())
+    }
+
     /// The FFN half of a layer: norm, dense or routed experts, the shared
     /// expert, the optional post-norm and the residual add into `x`.
     fn forward_ffn_layer(&self, layer: &Layer, x: &mut [f32], batch: usize) -> io::Result<()> {
@@ -4006,13 +4841,45 @@ impl MoeModel {
     }
 
     /// Run one feed-forward block with this model's activation: GLM-5.3's
-    /// clamped SwiGLU when `swiglu_limit` is set, SiTU-GLU for Kimi-K3,
-    /// plain SwiGLU otherwise.
+    /// clamped SwiGLU when `swiglu_limit` is set, else `activation`.
     fn ffn_act(&self, f: &Ffn, xs: &[f32], out: &mut [f32], batch: usize) -> io::Result<()> {
         if self.cfg.swiglu_limit > 0.0 {
             f.forward_batch_clamped(xs, out, batch, self.cfg.swiglu_limit)
         } else {
-            f.forward_batch_act(xs, out, batch, self.cfg.situ)
+            f.forward_batch_act(xs, out, batch, self.activation())
+        }
+    }
+
+    /// The experts' activation parameters: Inkling-2's softcapped SwiGLU,
+    /// whose caps default as colibri's when the file omits them, SiTU-GLU
+    /// when the file sets it (Kimi-K3), plain SwiGLU otherwise.
+    fn activation(&self) -> Option<(f32, f32)> {
+        if self.cfg.inkling2 {
+            Some((self.cfg.gate_cap, self.cfg.up_cap))
+        } else {
+            self.cfg.situ
+        }
+    }
+
+    /// One routed expert's FFN, with its global scales when the file has
+    /// them.
+    fn expert_act(
+        &self,
+        layer: &Layer,
+        e: usize,
+        xs: &[f32],
+        out: &mut [f32],
+        batch: usize,
+    ) -> io::Result<()> {
+        match &layer.expert_scales {
+            Some(s) => layer.experts[e].forward_batch_scaled(
+                xs,
+                out,
+                batch,
+                self.activation(),
+                (s.gate[e], s.up[e], s.down[e]),
+            ),
+            None => self.ffn_act(&layer.experts[e], xs, out, batch),
         }
     }
 
@@ -4130,7 +4997,7 @@ impl MoeModel {
                                 .copy_from_slice(&inp[b * width..(b + 1) * width]);
                         }
                         let mut ys = vec![0f32; m * width];
-                        self.ffn_act(&layer.experts[e], &xs, &mut ys, m)?;
+                        self.expert_act(layer, e, &xs, &mut ys, m)?;
                         // Muse Spark normalizes every expert's output
                         // before it joins the weighted sum
                         if let Some(l) = &layer.latent {
@@ -4352,7 +5219,8 @@ fn deltanet_forward(
 /// softmax over the `nb` block states plus the partial stream, every state
 /// RMS-normalized without a weight and scored `dot(q, n) / sqrt(D)`; each
 /// output is the weighted sum of the normalized states.
-#[allow(dead_code)] // wired into forward_inkling2 next
+///
+/// Every state and output is `[rows, d]`, and each row mixes its own states.
 fn ink2_attn_res(
     qs: &[f32],
     nq: usize,
@@ -4360,33 +5228,36 @@ fn ink2_attn_res(
     nb: usize,
     partial: &[f32],
     d: usize,
+    rows: usize,
     outs: &mut [Vec<f32>],
 ) {
     let n = nb + 1;
     let scale = 1.0 / (d as f32).sqrt();
-    let mut nrm = vec![0f32; n * d];
+    let mut nrm = vec![0f32; n * rows * d];
     for b in 0..n {
         let src = if b < nb { &blocks[b][..] } else { partial };
-        nrm[b * d..(b + 1) * d].copy_from_slice(&ink2_unorm(src, 1e-6));
+        for s in 0..rows {
+            let r = ink2_unorm(&src[s * d..(s + 1) * d], 1e-6);
+            nrm[(b * rows + s) * d..(b * rows + s + 1) * d].copy_from_slice(&r);
+        }
     }
     for j in 0..nq {
-        let q = &qs[j * d..(j + 1) * d];
-        let mut w = vec![0f32; n];
-        for b in 0..n {
-            w[b] = q
-                .iter()
-                .zip(&nrm[b * d..(b + 1) * d])
-                .map(|(&x, &y)| x * y)
-                .sum::<f32>()
-                * scale;
-        }
-        softmax(&mut w);
         let o = &mut outs[j];
         o.clear();
-        o.resize(d, 0.0);
-        for b in 0..n {
-            for i in 0..d {
-                o[i] += w[b] * nrm[b * d + i];
+        o.resize(rows * d, 0.0);
+        for s in 0..rows {
+            let q = &qs[j * d..(j + 1) * d];
+            let mut w = vec![0f32; n];
+            for b in 0..n {
+                let st = &nrm[(b * rows + s) * d..(b * rows + s + 1) * d];
+                w[b] = q.iter().zip(st).map(|(&x, &y)| x * y).sum::<f32>() * scale;
+            }
+            softmax(&mut w);
+            for b in 0..n {
+                let st = &nrm[(b * rows + s) * d..(b * rows + s + 1) * d];
+                for i in 0..d {
+                    o[s * d + i] += w[b] * st[i];
+                }
             }
         }
     }
@@ -4394,8 +5265,7 @@ fn ink2_attn_res(
 
 /// Inkling-2's loop message gate: `out = (1 - tanh(F z)) h + tanh(G z) m`
 /// with `z = W [unorm(h); unorm(m)]`, `W` `[rank, 2D]`, `F`/`G` `[D, rank]`.
-/// `out` may alias `h`.
-#[allow(dead_code)] // wired into forward_inkling2 next
+/// `h`, `msg` and `out` are `[rows, D]`.
 fn ink2_loop_gate(
     w: &QMat,
     f: &QMat,
@@ -4403,20 +5273,24 @@ fn ink2_loop_gate(
     h: &[f32],
     msg: &[f32],
     out: &mut [f32],
-    rank: usize,
+    rows: usize,
     eps: f32,
 ) {
-    let d = h.len();
-    let mut hn = ink2_unorm(h, eps);
-    hn.extend_from_slice(&ink2_unorm(msg, eps));
-    let mut z = vec![0f32; rank];
-    w.matvec(&hn, &mut z);
+    let d = w.cols / 2;
+    let rank = w.rows;
     let mut fz = vec![0f32; d];
     let mut gz = vec![0f32; d];
-    f.matvec(&z, &mut fz);
-    g.matvec(&z, &mut gz);
-    for i in 0..d {
-        out[i] = (1.0 - fz[i].tanh()) * h[i] + gz[i].tanh() * msg[i];
+    for s in 0..rows {
+        let (h, m) = (&h[s * d..(s + 1) * d], &msg[s * d..(s + 1) * d]);
+        let mut hn = ink2_unorm(h, eps);
+        hn.extend_from_slice(&ink2_unorm(m, eps));
+        let mut z = vec![0f32; rank];
+        w.matvec(&hn, &mut z);
+        f.matvec(&z, &mut fz);
+        g.matvec(&z, &mut gz);
+        for i in 0..d {
+            out[s * d + i] = (1.0 - fz[i].tanh()) * h[i] + gz[i].tanh() * m[i];
+        }
     }
 }
 
@@ -5412,7 +6286,10 @@ mod tests {
                         mlp_res_q: None,
                         k_dyn: None,
                         v_dyn: None,
+                        k_dyn_scale: 1.0,
+                        v_dyn_scale: 1.0,
                         loop_ctrl: Vec::new(),
+                        expert_scales: None,
                         dense_scale: 1.0,
                         router_gscale: 1.0,
                         shared_experts: Vec::new(),
@@ -5430,6 +6307,7 @@ mod tests {
                 dn_rec: (0..n_layer).map(|_| Vec::new()).collect(),
                 index_state: (0..n_layer).map(|_| (Vec::new(), Vec::new())).collect(),
                 out_sw: None,
+                out_res_q: None,
                 loop_msg_q: Vec::new(),
                 embed_norm_w: None,
                 pos: 0,
@@ -10713,6 +11591,876 @@ mod tests {
         exp_down: Vec<f32>,
     }
 
+    /// A tiny looping Inkling-2 model: five blocks, two passes over blocks 2..5,
+    /// sliding-window attention on the odd layers, short convolutions whose
+    /// K/V taps turn dynamic on global layers, block attention residuals and
+    /// per-site loop controllers. Its reference forward works one row at a
+    /// time and keeps the convolution rings per state layer.
+    struct Inkling2Fixture {
+        d: usize,
+        vocab: usize,
+        nh: usize,
+        hd: usize,
+        kvh: usize,
+        dr: usize,
+        ext: usize,
+        k: usize,
+        window: usize,
+        qk_clip: f32,
+        rel_clip: f32,
+        block: usize,
+        loop_start: usize,
+        loop_end: usize,
+        passes: usize,
+        log_floor: f32,
+        log_alpha: f32,
+        eps: f32,
+        embd: Vec<f32>,
+        out_norm: Vec<f32>,
+        out_w: Vec<f32>,
+        out_q: Vec<f32>,
+        loop_q: Vec<f32>,
+        layers: Vec<Ink2Layer>,
+    }
+
+    struct Ink2Layer {
+        local: bool,
+        bank_bias: bool,
+        in_ln: Vec<f32>,
+        q_in: Vec<f32>,
+        k_in: Vec<f32>,
+        v_in: Vec<f32>,
+        post_ln: Vec<f32>,
+        wq: Vec<f32>,
+        wk: Vec<f32>,
+        wv: Vec<f32>,
+        wr: Vec<f32>,
+        wo: Vec<f32>,
+        ag: Vec<f32>,
+        sink: Vec<f32>,
+        q_clip: Vec<f32>,
+        r_clip: Vec<f32>,
+        bank: Vec<f32>,
+        aq: Vec<f32>,
+        mq: Vec<f32>,
+        k_taps: Vec<f32>,
+        v_taps: Vec<f32>,
+        k_dyn: Vec<f32>,
+        v_dyn: Vec<f32>,
+        a_taps: Vec<f32>,
+        m_taps: Vec<f32>,
+        ctrl: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>,
+        gate: Vec<f32>,
+        up: Vec<f32>,
+        down: Vec<f32>,
+    }
+
+    /// The row-wise half of Inkling-2's numeric helpers, written
+    /// independently of the engine's flat implementations.
+    struct I2;
+
+    impl I2 {
+        fn unorm(x: &[f32], eps: f32) -> Vec<f32> {
+            let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+            let r = 1.0 / (ms + eps).sqrt();
+            x.iter().map(|v| v * r).collect()
+        }
+
+        fn clip(x: &mut [f32], scale: Option<f32>, thr: f32) {
+            if let Some(s) = scale {
+                for v in x.iter_mut() {
+                    *v *= s;
+                }
+            }
+            let n = x.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let f = thr / (n + 1e-6);
+            if f < 1.0 {
+                for v in x.iter_mut() {
+                    *v *= f;
+                }
+            }
+        }
+
+        /// One causal short convolution `(w*x + x)` over each channel, with
+        /// the tap index `j` reading lag `K-1-j` and lagged rows coming from
+        /// the ring buffer (which is advanced afterwards).
+        fn conv(x: &[f32], chans: usize, taps: &[f32], ring: &mut [f32]) -> Vec<Vec<f32>> {
+            let k = taps.len() / chans;
+            let p = k - 1;
+            let rows = x.len() / chans;
+            let mut out = Vec::with_capacity(rows);
+            for s in 0..rows {
+                let mut row = vec![0.0; chans];
+                for c in 0..chans {
+                    let mut acc = 0.0;
+                    for j in 0..k {
+                        let lag = k - 1 - j;
+                        let src = if lag == 0 {
+                            x[s * chans + c]
+                        } else if s >= lag {
+                            x[(s - lag) * chans + c]
+                        } else {
+                            ring[c * p + (p - (lag - s))]
+                        };
+                        acc += taps[c * k + j] * src;
+                    }
+                    row[c] = acc + x[s * chans + c];
+                }
+                out.push(row);
+            }
+            I2::advance_ring(x, chans, ring, rows);
+            out
+        }
+
+        /// The global K/V convolution: taps are lag-major (`stat[lag*chans+c]`)
+        /// plus a per-row dynamic part, and the result is scaled by
+        /// `1/sqrt(2K+1)`.
+        fn dsconv(
+            x: &[f32],
+            chans: usize,
+            stat: &[f32],
+            dyn_w: &[Vec<f32>],
+            ring: &mut [f32],
+            k: usize,
+        ) -> Vec<Vec<f32>> {
+            let p = k - 1;
+            let sc = ((2 * k + 1) as f32).sqrt();
+            let rows = x.len() / chans;
+            let mut out = Vec::with_capacity(rows);
+            for s in 0..rows {
+                let mut row = vec![0.0; chans];
+                for c in 0..chans {
+                    let mut acc = 0.0;
+                    for lag in 0..k {
+                        let src = if lag == 0 {
+                            x[s * chans + c]
+                        } else if s >= lag {
+                            x[(s - lag) * chans + c]
+                        } else {
+                            ring[c * p + (p - (lag - s))]
+                        };
+                        acc += (stat[lag * chans + c] + dyn_w[s][lag * chans + c]) * src;
+                    }
+                    row[c] = (acc + x[s * chans + c]) / sc;
+                }
+                out.push(row);
+            }
+            I2::advance_ring(x, chans, ring, rows);
+            out
+        }
+
+        fn advance_ring(x: &[f32], chans: usize, ring: &mut [f32], rows: usize) {
+            let p = ring.len() / chans;
+            if p == 0 {
+                return;
+            }
+            let old = ring.to_vec();
+            for c in 0..chans {
+                for j in 0..p {
+                    let idx = rows + j;
+                    ring[c * p + j] = if idx >= p {
+                        x[(idx - p) * chans + c]
+                    } else {
+                        old[c * p + idx]
+                    };
+                }
+            }
+        }
+
+        fn flat(rows: Vec<Vec<f32>>) -> Vec<f32> {
+            rows.concat()
+        }
+    }
+
+    /// Short-conv taps: constant across lags when `repeat` (so the loader's
+    /// lag-major reorder cannot change them), else one value per tap.
+    fn conv_taps(lc: &mut Lcg, chans: usize, k: usize, repeat: bool) -> Vec<f32> {
+        if repeat {
+            let base = lc.vec(chans, 0.4);
+            (0..k).flat_map(|_| base.iter().cloned()).collect()
+        } else {
+            lc.vec(chans * k, 0.4)
+        }
+    }
+
+    /// The global convolution's static taps in the reference's lag-major
+    /// order, read from the channel-major storage of `conv_taps`.
+    fn lag_major(taps: &[f32], chans: usize, k: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(chans * k);
+        for lag in 0..k {
+            for c in 0..chans {
+                out.push(taps[c * k + (k - 1 - lag)]);
+            }
+        }
+        out
+    }
+
+    impl Inkling2Fixture {
+        fn new(seed: u32) -> Self {
+            let (d, vocab, nh, hd, kvh, dr, ext, k, window) = (8, 16, 2, 4, 1, 2, 3, 2, 3);
+            let n_layer = 5;
+            let mut lc = Lcg(seed);
+            let norms = |n: usize, lc: &mut Lcg| lc.unit(n);
+            let mat = |o: usize, i: usize, lc: &mut Lcg| lc.vec(o * i, 0.6);
+            let qdim = nh * hd;
+            let kvdim = kvh * hd;
+            let mut layers = Vec::new();
+            for li in 0..n_layer {
+                let local = li % 2 == 0;
+                let bank_bias = li % 2 == 0;
+                let ctrl = (2..n_layer).contains(&li);
+                // the loop layers carry no attention mix, so their loop gates
+                // see the same vector at both inputs
+                let aq_n = if li >= 2 { 0 } else if local { 1 } else { 3 };
+                let l = Ink2Layer {
+                    local,
+                    bank_bias,
+                    in_ln: norms(d, &mut lc),
+                    q_in: norms(d, &mut lc),
+                    k_in: norms(d, &mut lc),
+                    v_in: norms(d, &mut lc),
+                    post_ln: norms(d, &mut lc),
+                    wq: mat(qdim, d, &mut lc),
+                    wk: mat(kvdim, d, &mut lc),
+                    wv: mat(kvdim, d, &mut lc),
+                    wr: mat(nh * dr, d, &mut lc),
+                    wo: mat(d, qdim, &mut lc),
+                    ag: if li == 1 {
+                        mat(qdim, d, &mut lc)
+                    } else {
+                        Vec::new()
+                    },
+                    sink: if li == 1 { lc.vec(nh * d, 0.5) } else { Vec::new() },
+                    // constant within a head: the reference broadcasts the
+                    // head's first entry, as colibri does
+                    q_clip: if li == 1 {
+                        (0..nh)
+                            .flat_map(|h| vec![0.5 + 0.25 * h as f32; hd])
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    r_clip: if li == 1 {
+                        (0..nh)
+                            .flat_map(|h| vec![0.4 + 0.3 * h as f32; dr])
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    bank: if bank_bias {
+                        lc.vec(ext * dr, 0.5)
+                    } else {
+                        lc.vec(dr * ext, 0.5)
+                    },
+                    aq: mat(aq_n * d, d, &mut lc),
+                    mq: if li == 2 {
+                        Vec::new()
+                    } else {
+                        mat(d, d, &mut lc)
+                    },
+                    // global static taps repeat across lags, so the loader's
+                    // lag-major reorder cannot change them; the dynamic taps
+                    // stay zero (how a checkpoint pre-scales them is not the
+                    // reference's business)
+                    k_taps: conv_taps(&mut lc, kvdim, k, li % 2 == 1),
+                    v_taps: conv_taps(&mut lc, kvdim, k, li % 2 == 1),
+                    k_dyn: if li % 2 == 1 {
+                        vec![0.0; kvdim * k * d]
+                    } else {
+                        Vec::new()
+                    },
+                    v_dyn: if li % 2 == 1 {
+                        vec![0.0; kvdim * k * d]
+                    } else {
+                        Vec::new()
+                    },
+                    a_taps: lc.vec(d * k, 0.4),
+                    m_taps: lc.vec(d * k, 0.4),
+                    ctrl: if ctrl {
+                        let rank = 2;
+                        vec![(
+                            mat(rank, 2 * d, &mut lc),
+                            mat(d, rank, &mut lc),
+                            mat(d, rank, &mut lc),
+                        )]
+                    } else {
+                        Vec::new()
+                    },
+                    gate: mat(4, d, &mut lc),
+                    up: mat(4, d, &mut lc),
+                    down: mat(d, 4, &mut lc),
+                };
+                layers.push(l);
+            }
+            let n_loop = (2..n_layer).count();
+            Self {
+                d,
+                vocab,
+                nh,
+                hd,
+                kvh,
+                dr,
+                ext,
+                k,
+                window,
+                qk_clip: 1.5,
+                rel_clip: 0.8,
+                block: 2,
+                loop_start: 2,
+                loop_end: n_layer,
+                passes: 2,
+                log_floor: 1.0,
+                log_alpha: 0.3,
+                eps: 1e-6,
+                embd: lc.vec(vocab * d, 1.0),
+                out_norm: norms(d, &mut lc),
+                out_w: mat(vocab, d, &mut lc),
+                out_q: mat(d, d, &mut lc),
+                loop_q: mat(n_loop * 4 * d, d, &mut lc),
+                layers,
+            }
+        }
+
+        fn n_layer(&self) -> usize {
+            self.layers.len()
+        }
+
+        fn qdim(&self) -> usize {
+            self.nh * self.hd
+        }
+
+        fn kvdim(&self) -> usize {
+            self.kvh * self.hd
+        }
+
+        /// The cache slot (and convolution ring) a layer uses in a pass.
+        fn state_layer(&self, pass: usize, l: usize) -> usize {
+            if pass == 0 {
+                l
+            } else {
+                self.n_layer()
+                    + (pass - 1) * (self.loop_end - self.loop_start) + (l - self.loop_start)
+            }
+        }
+
+        fn n_state(&self) -> usize {
+            self.n_layer() + (self.passes - 1) * (self.loop_end - self.loop_start)
+        }
+
+        fn forward(&self, tokens: &[u32]) -> Vec<f32> {
+            let d = self.d;
+            let rows = tokens.len();
+            let mut x: Vec<Vec<f32>> = tokens
+                .iter()
+                .map(|&t| self.embd[t as usize * d..(t as usize + 1) * d].to_vec())
+                .collect();
+            let mut rings: Vec<[Vec<f32>; 4]> = (0..self.n_state())
+                .map(|_| {
+                    [
+                        vec![0.0; self.kvdim() * (self.k - 1)],
+                        vec![0.0; self.kvdim() * (self.k - 1)],
+                        vec![0.0; d * (self.k - 1)],
+                        vec![0.0; d * (self.k - 1)],
+                    ]
+                })
+                .collect();
+            let mut blocks: Vec<Vec<f32>> = Vec::new();
+            let ls = self.loop_start;
+            let le = self.loop_end;
+            for i in 0..ls {
+                self.layer(i, i, &mut x, &mut blocks, None, &mut rings);
+            }
+            let pre = x.clone();
+            let pre_b = blocks.len();
+            let mut xprev: Vec<Vec<f32>> = Vec::new();
+            for p in 0..self.passes {
+                let mut prevb: Vec<Vec<f32>> = Vec::new();
+                if p > 0 {
+                    prevb = blocks.split_off(pre_b);
+                    if !prevb.is_empty() {
+                        prevb.remove(0);
+                    }
+                    xprev = std::mem::replace(&mut x, pre.clone());
+                }
+                for i in ls..le {
+                    let msg = if p > 0 {
+                        let base = (i - ls) * 4 * d;
+                        let qs = &self.loop_q[base..base + 4 * d];
+                        Some(self.attn_res(qs, 4, &prevb, &xprev))
+                    } else {
+                        None
+                    };
+                    let v = self.state_layer(p, i);
+                    self.layer(i, v, &mut x, &mut blocks, msg.as_deref(), &mut rings);
+                }
+            }
+            for i in le..self.n_layer() {
+                self.layer(i, i, &mut x, &mut blocks, None, &mut rings);
+            }
+            let fin = self.attn_res(&self.out_q, 1, &blocks, &x);
+            x = rows_split(&fin[0], d);
+            let last = &x[rows - 1];
+            let h = rmsnorm(last, &self.out_norm, self.eps);
+            matvec(&self.out_w, &h, self.vocab)
+        }
+
+        fn layer(
+            &self,
+            li: usize,
+            v: usize,
+            x: &mut Vec<Vec<f32>>,
+            blocks: &mut Vec<Vec<f32>>,
+            msg: Option<&[Vec<f32>]>,
+            rings: &mut Vec<[Vec<f32>; 4]>,
+        ) {
+            let l = &self.layers[li];
+            let d = self.d;
+            let mut iq = x.clone();
+            let mut ik = x.clone();
+            let mut iv = x.clone();
+            if !l.aq.is_empty() {
+                let nq = l.aq.len() / d;
+                let outs = self.attn_res(&l.aq, nq, blocks, x);
+                iq = rows_split(&outs[0], d);
+                if l.local {
+                    ik = iq.clone();
+                    iv = iq.clone();
+                } else {
+                    ik = rows_split(&outs[1], d);
+                    iv = rows_split(&outs[2], d);
+                }
+            }
+            if let Some(m) = msg {
+                // the loop layers carry no attention mix, so each gate sees
+                // the layer input on both sides, and each site reads its own
+                // vector
+                if let Some(c) = l.ctrl.get(1) {
+                    ik = rows_split(&self.loop_gate(&I2::flat(ik.clone()), &m[1], c), d);
+                }
+                if let Some(c) = l.ctrl.get(2) {
+                    iv = rows_split(&self.loop_gate(&I2::flat(iv.clone()), &m[2], c), d);
+                }
+                if let Some(c) = l.ctrl.get(0) {
+                    iq = rows_split(&self.loop_gate(&I2::flat(iq.clone()), &m[0], c), d);
+                }
+            }
+            let (gq, gk, gv) = if l.local {
+                (&l.in_ln, &l.in_ln, &l.in_ln)
+            } else {
+                (&l.q_in, &l.k_in, &l.v_in)
+            };
+            let nq: Vec<Vec<f32>> = iq
+                .iter()
+                .map(|r| rmsnorm(r, gq, self.eps))
+                .collect();
+            let nk: Vec<Vec<f32>> = ik.iter().map(|r| rmsnorm(r, gk, self.eps)).collect();
+            let nv: Vec<Vec<f32>> = iv.iter().map(|r| rmsnorm(r, gv, self.eps)).collect();
+            let att = self.attention(li, v, &nq, &nk, &nv, rings);
+            let sq = ((self.k + 1) as f32).sqrt();
+            let mut a = I2::flat(I2::conv(&I2::flat(att), d, &l.a_taps, &mut rings[v][2]));
+            for w in a.iter_mut() {
+                *w /= sq;
+            }
+            let res: Vec<f32> = if li % self.block == 0 {
+                blocks.push(x.concat());
+                a
+            } else {
+                x.concat().iter().zip(&a).map(|(p, q)| p + q).collect()
+            };
+            let res_rows = rows_split(&res, d);
+            let mo = if l.mq.is_empty() {
+                res.clone()
+            } else {
+                self.attn_res(&l.mq, 1, blocks, &res_rows)[0].clone()
+            };
+            let mo = match msg {
+                Some(m) => match l.ctrl.get(3) {
+                    Some(c) => self.loop_gate(&mo, &m[3], c),
+                    None => mo,
+                },
+                None => mo,
+            };
+            let nq: Vec<Vec<f32>> = mo.chunks(d).map(|r| rmsnorm(r, &l.post_ln, self.eps)).collect();
+            let mut ml = I2::flat(self.mlp(l, &nq));
+            ml = I2::flat(I2::conv(&ml, d, &l.m_taps, &mut rings[v][3]));
+            for w in ml.iter_mut() {
+                *w /= sq;
+            }
+            *x = rows_split(&res.iter().zip(&ml).map(|(p, q)| p + q).collect::<Vec<f32>>(), d);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn attention(
+            &self,
+            li: usize,
+            v: usize,
+            xq: &[Vec<f32>],
+            xk: &[Vec<f32>],
+            xv: &[Vec<f32>],
+            rings: &mut Vec<[Vec<f32>; 4]>,
+        ) -> Vec<Vec<f32>> {
+            let l = &self.layers[li];
+            let (d, nh, hd, dr, ext) = (self.d, self.nh, self.hd, self.dr, self.ext);
+            let qdim = nh * hd;
+            let kvdim = self.kvdim();
+            let rows = xq.len();
+            let mut qraw: Vec<Vec<f32>> = xq.iter().map(|r| matvec(&l.wq, r, qdim)).collect();
+            let kraw: Vec<Vec<f32>> = xk.iter().map(|r| matvec(&l.wk, r, kvdim)).collect();
+            let vraw: Vec<Vec<f32>> = xv.iter().map(|r| matvec(&l.wv, r, kvdim)).collect();
+            let mut rraw: Vec<Vec<f32>> = xq.iter().map(|r| matvec(&l.wr, r, nh * dr)).collect();
+            let kflat = I2::flat(kraw);
+            let vflat = I2::flat(vraw);
+            let (mut kk, mut vv) = if l.local {
+                let sq = ((self.k + 1) as f32).sqrt();
+                let mut kk = I2::flat(I2::conv(&kflat, kvdim, &l.k_taps, &mut rings[v][0]));
+                let mut vv = I2::flat(I2::conv(&vflat, kvdim, &l.v_taps, &mut rings[v][1]));
+                for w in kk.iter_mut().chain(vv.iter_mut()) {
+                    *w /= sq;
+                }
+                (kk, vv)
+            } else {
+                // A folded GGUF's global taps are unfolded like the loader
+                // does: `st[lag] = g[lag] * sqrt(2K+1) - (lag == 0)`, and the
+                // dynamic projection is scaled by the same factor.
+                let sq2 = ((2 * self.k + 1) as f32).sqrt();
+                let mut stat_k = lag_major(&l.k_taps, kvdim, self.k);
+                let mut stat_v = lag_major(&l.v_taps, kvdim, self.k);
+                for w in stat_k.iter_mut().chain(stat_v.iter_mut()) {
+                    *w *= sq2;
+                }
+                for c in 0..kvdim {
+                    stat_k[c] -= 1.0;
+                    stat_v[c] -= 1.0;
+                }
+                let dyn_w: Vec<Vec<f32>> =
+                    (0..rows).map(|_| vec![0.0; kvdim * self.k]).collect();
+                (
+                    I2::flat(I2::dsconv(&kflat, kvdim, &stat_k, &dyn_w, &mut rings[v][0], self.k)),
+                    I2::flat(I2::dsconv(&vflat, kvdim, &stat_v, &dyn_w, &mut rings[v][1], self.k)),
+                )
+            };
+            for s in 0..rows {
+                for h in 0..nh {
+                    let qs = if l.q_clip.is_empty() { None } else { Some(l.q_clip[h * hd]) };
+                    I2::clip(&mut qraw[s][h * hd..(h + 1) * hd], qs, self.qk_clip);
+                    let rs = if l.r_clip.is_empty() { None } else { Some(l.r_clip[h * dr]) };
+                    I2::clip(&mut rraw[s][h * dr..(h + 1) * dr], rs, self.rel_clip);
+                }
+                for kh in 0..self.kvh {
+                    let lo = s * kvdim + kh * hd;
+                    I2::clip(&mut kk[lo..lo + hd], None, self.qk_clip);
+                    let u = I2::unorm(&vv[lo..lo + hd], self.eps);
+                    vv[lo..lo + hd].copy_from_slice(&u);
+                }
+            }
+            let mut outs: Vec<Vec<f32>> = vec![vec![0.0; qdim]; rows];
+            let scale = 1.0 / (hd as f32).sqrt();
+            let group = nh / self.kvh;
+            for s in 0..rows {
+                let pos = s;
+                // causal window of a sliding layer; a global layer sees all
+                let t0 = if l.local && pos + 1 > self.window {
+                    pos + 1 - self.window
+                } else {
+                    0
+                };
+                let tau = if l.local || self.log_floor == 0.0 {
+                    1.0
+                } else {
+                    let en = (pos + 1) as f32 / self.log_floor;
+                    if en > 1.0 {
+                        1.0 + self.log_alpha * en.ln()
+                    } else {
+                        1.0
+                    }
+                };
+                let sk = if l.sink.is_empty() {
+                    Vec::new()
+                } else {
+                    matvec(&l.sink, &xq[s], nh)
+                };
+                let mut cx = vec![0.0; qdim];
+                for h in 0..nh {
+                    let kh = h / group;
+                    let qh = &qraw[s][h * hd..(h + 1) * hd];
+                    let mut scores = Vec::with_capacity(pos - t0 + 1);
+                    for t in t0..=pos {
+                        let dotv = dot(qh, &kk[t * kvdim + kh * hd..t * kvdim + (kh + 1) * hd]);
+                        let dist = pos - t;
+                        let rel = if dist < ext {
+                            let mut acc = 0.0;
+                            for dd in 0..dr {
+                                acc += rraw[s][h * dr + dd] * l.bank[dd * ext + dist];
+                            }
+                            acc
+                        } else {
+                            0.0
+                        };
+                        scores.push(tau * (dotv * scale + rel));
+                    }
+                    let sink = if sk.is_empty() { 0.0 } else { sk[h] };
+                    let mx = scores.iter().cloned().fold(sink, f32::max);
+                    let mut den = (sink - mx).exp();
+                    for sc in &scores {
+                        den += (sc - mx).exp();
+                    }
+                    for (j, t) in (t0..=pos).enumerate() {
+                        let w = (scores[j] - mx).exp() / den;
+                        for dd in 0..hd {
+                            cx[h * hd + dd] += w * vv[t * kvdim + kh * hd + dd];
+                        }
+                    }
+                }
+                if !l.ag.is_empty() {
+                    let gt = matvec(&l.ag, &xq[s], qdim);
+                    for j in 0..qdim {
+                        cx[j] *= sigmoid(gt[j]);
+                    }
+                }
+                outs[s] = matvec(&l.wo, &cx, d);
+            }
+            outs
+        }
+
+        /// The block attention residual: softmax over `nq` queries of the
+        /// normalized block states (and the current state), each output a
+        /// weighted mix of them.
+        fn attn_res(&self, aq: &[f32], nq: usize, blocks: &[Vec<f32>], x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+            let d = self.d;
+            let rows = x.len();
+            // one flat [rows, d] output per query
+            let mut outs = vec![vec![0.0; rows * d]; nq];
+            let inv = 1.0 / (d as f32).sqrt();
+            for s in 0..rows {
+                let mut cand: Vec<Vec<f32>> = blocks
+                    .iter()
+                    .map(|b| I2::unorm(&b[s * d..(s + 1) * d], self.eps))
+                    .collect();
+                cand.push(I2::unorm(&x[s], self.eps));
+                for i in 0..nq {
+                    let q = &aq[i * d..(i + 1) * d];
+                    let mut sc: Vec<f32> = cand.iter().map(|c| dot(q, c) * inv).collect();
+                    softmax(&mut sc);
+                    for (j, w) in sc.iter().enumerate() {
+                        for dd in 0..d {
+                            outs[i][s * d + dd] += w * cand[j][dd];
+                        }
+                    }
+                }
+            }
+            outs
+        }
+
+        /// One loop-controller gate, per row: `h` and `msg` mixed by a
+        /// rank-limited forget/gain pair, both normalized to form `z`.
+        fn loop_gate(&self, h: &[f32], msg: &[f32], ctrl: &(Vec<f32>, Vec<f32>, Vec<f32>)) -> Vec<f32> {
+            let d = self.d;
+            let rows = h.len() / d;
+            let (w, f, g) = ctrl;
+            let rank = f.len() / d;
+            let mut out = vec![0.0; h.len()];
+            for s in 0..rows {
+                let hr = &h[s * d..(s + 1) * d];
+                let mr = &msg[s * d..(s + 1) * d];
+                let mut cat = I2::unorm(hr, self.eps);
+                cat.extend(I2::unorm(mr, self.eps));
+                let z = matvec(w, &cat, rank);
+                let fz = matvec(f, &z, d);
+                let gz = matvec(g, &z, d);
+                for i in 0..d {
+                    out[s * d + i] = (1.0 - fz[i].tanh()) * hr[i] + gz[i].tanh() * mr[i];
+                }
+            }
+            out
+        }
+
+        fn mlp(&self, l: &Ink2Layer, x: &[Vec<f32>]) -> Vec<Vec<f32>> {
+            let d = self.d;
+            let ff = l.gate.len() / d;
+            x.iter()
+                .map(|xr| {
+                    let g = matvec(&l.gate, xr, ff);
+                    let u = matvec(&l.up, xr, ff);
+                    let act: Vec<f32> = (0..ff).map(|i| situ_gate(g[i], u[i], 4.0, 25.0)).collect();
+                    matvec(&l.down, &act, d)
+                })
+                .collect()
+        }
+
+        fn write_gguf(&self, path: &std::path::Path) {
+            let d = self.d;
+            let nl = self.n_layer();
+            let qdim = self.qdim();
+            let kvdim = self.kvdim();
+            let a = "inkling2_loop";
+            let ak = |s: &str| format!("{a}.{s}");
+            let k_blocks = ak("block_count");
+            let k_ctx = ak("context_length");
+            let k_embd = ak("embedding_length");
+            let k_ff = ak("feed_forward_length");
+            let k_nh = ak("attention.head_count");
+            let k_nkv = ak("attention.head_count_kv");
+            let k_kl = ak("attention.key_length");
+            let k_vl = ak("attention.value_length");
+            let k_eps = ak("attention.layer_norm_rms_epsilon");
+            let k_rbase = ak("rope.freq_base");
+            let k_rdim = ak("rope.dimension_count");
+            let k_rbd = ak("attention.relative_bias_dim");
+            let k_rbe = ak("attention.relative_bias_extent");
+            let k_sw = ak("attention.sliding_window");
+            let k_swp = ak("attention.sliding_window_pattern");
+            let k_conv = ak("sconv_kernel_size");
+            let k_blk = ak("n_layers_per_attn_res_block");
+            let k_qk = ak("qk_l2_clip_threshold");
+            let k_rel = ak("rel_l2_clip_threshold");
+            let k_gcap = ak("mlp_gate_softcap");
+            let k_ucap = ak("mlp_up_softcap");
+            let k_loops = ak("num_loops");
+            let k_ls = ak("loop.core_start");
+            let k_le = ak("loop.core_end");
+            let k_lr = ak("loop.gate_rank");
+            let k_lf = ak("log_scaling_n_floor");
+            let k_la = ak("log_scaling_alpha");
+            let u32s = |v: &[u32]| MetaValue::Array(v.iter().map(|&z| MetaValue::U32(z)).collect());
+            let meta = vec![
+                ("general.architecture", MetaValue::String(a.into())),
+                (&k_blocks[..], MetaValue::U32(nl as u32)),
+                (&k_ctx[..], MetaValue::U32(64)),
+                (&k_embd[..], MetaValue::U32(d as u32)),
+                (&k_ff[..], MetaValue::U32(4)),
+                (&k_nh[..], MetaValue::U32(self.nh as u32)),
+                (&k_nkv[..], u32s(&vec![self.kvh as u32; nl])),
+                (&k_kl[..], MetaValue::U32(self.hd as u32)),
+                (&k_vl[..], MetaValue::U32(self.hd as u32)),
+                (&k_eps[..], MetaValue::F32(self.eps)),
+                (&k_rbase[..], MetaValue::F32(10000.0)),
+                (&k_rdim[..], MetaValue::U32(2)),
+                (&k_rbd[..], MetaValue::U32(self.dr as u32)),
+                (&k_rbe[..], MetaValue::U32(self.ext as u32)),
+                (&k_sw[..], u32s(&(0..nl).map(|li| if li % 2 == 0 { self.window as u32 } else { 0 }).collect::<Vec<_>>())),
+                (&k_swp[..], MetaValue::Array((0..nl).map(|li| MetaValue::Bool(li % 2 == 0)).collect())),
+                (&k_conv[..], MetaValue::U32(self.k as u32)),
+                (&k_blk[..], MetaValue::U32(self.block as u32)),
+                (&k_qk[..], MetaValue::F32(self.qk_clip)),
+                (&k_rel[..], MetaValue::F32(self.rel_clip)),
+                (&k_gcap[..], MetaValue::F32(4.0)),
+                (&k_ucap[..], MetaValue::F32(25.0)),
+                (&k_loops[..], MetaValue::U32(self.passes as u32)),
+                (&k_ls[..], MetaValue::U32(self.loop_start as u32)),
+                (&k_le[..], MetaValue::U32(self.loop_end as u32)),
+                (&k_lr[..], MetaValue::U32(2)),
+                (&k_lf[..], MetaValue::F32(self.log_floor)),
+                (&k_la[..], MetaValue::F32(self.log_alpha)),
+                (
+                    "tokenizer.ggml.tokens",
+                    MetaValue::Array(
+                        (0..self.vocab)
+                            .map(|i| MetaValue::String(format!("t{i}")))
+                            .collect(),
+                    ),
+                ),
+            ];
+            let mut owned: Vec<(String, Vec<u64>, Vec<f32>)> = vec![
+                ("token_embd.weight".into(), vec![d as u64, self.vocab as u64], self.embd.clone()),
+                ("output_norm.weight".into(), vec![d as u64], self.out_norm.clone()),
+                ("output.weight".into(), vec![d as u64, self.vocab as u64], self.out_w.clone()),
+                ("output_res_query.weight".into(), vec![d as u64, d as u64], self.out_q.clone()),
+                (
+                    "loop_msg_query.weight".into(),
+                    vec![d as u64, (self.loop_q.len() / d) as u64],
+                    self.loop_q.clone(),
+                ),
+            ];
+            for (li, l) in self.layers.iter().enumerate() {
+                let p = |s: &str| format!("blk.{li}.{s}");
+                owned.push((p("attn_norm.weight"), vec![d as u64], l.in_ln.clone()));
+                owned.push((p("ffn_norm.weight"), vec![d as u64], l.post_ln.clone()));
+                owned.push((p("attn_q.weight"), vec![d as u64, qdim as u64], l.wq.clone()));
+                owned.push((p("attn_k.weight"), vec![d as u64, kvdim as u64], l.wk.clone()));
+                owned.push((p("attn_v.weight"), vec![d as u64, kvdim as u64], l.wv.clone()));
+                owned.push((p("attn_r.weight"), vec![d as u64, (self.nh * self.dr) as u64], l.wr.clone()));
+                owned.push((p("attn_output.weight"), vec![qdim as u64, d as u64], l.wo.clone()));
+                if !l.ag.is_empty() {
+                    owned.push((p("attn_gate.weight"), vec![d as u64, qdim as u64], l.ag.clone()));
+                }
+                if !l.sink.is_empty() {
+                    owned.push((p("attn_sink_proj.weight"), vec![d as u64, self.nh as u64], l.sink.clone()));
+                }
+                if !l.q_clip.is_empty() {
+                    owned.push((p("attn_q_clip.weight"), vec![qdim as u64], l.q_clip.clone()));
+                }
+                if !l.r_clip.is_empty() {
+                    owned.push((p("attn_r_clip.weight"), vec![(self.nh * self.dr) as u64], l.r_clip.clone()));
+                }
+                if l.bank_bias {
+                    // [ext, dr] on disk, the loader transposes it to bank[dd*ext + e]
+                    let mut t = Vec::with_capacity(self.ext * self.dr);
+                    for e in 0..self.ext {
+                        for dd in 0..self.dr {
+                            t.push(l.bank[dd * self.ext + e]);
+                        }
+                    }
+                    owned.push((p("attn_rel_bias.weight"), vec![self.dr as u64, self.ext as u64], t));
+                } else {
+                    owned.push((p("attn_rel_proj.weight"), vec![self.ext as u64, self.dr as u64], l.bank.clone()));
+                }
+                if !l.aq.is_empty() {
+                    let nq = l.aq.len() / d;
+                    owned.push((p("attn_res_query.weight"), vec![d as u64, (nq * d) as u64], l.aq.clone()));
+                }
+                if !l.mq.is_empty() {
+                    owned.push((p("ffn_res_query.weight"), vec![d as u64, d as u64], l.mq.clone()));
+                }
+                if !l.local {
+                    owned.push((p("attn_q_in_norm.weight"), vec![d as u64], l.q_in.clone()));
+                    owned.push((p("attn_k_in_norm.weight"), vec![d as u64], l.k_in.clone()));
+                    owned.push((p("attn_v_in_norm.weight"), vec![d as u64], l.v_in.clone()));
+                }
+                // A local layer's GGUF taps are folded: residual and
+                // 1/sqrt(K+1) live in them, and the loader unfolds them back
+                // to the plain kernel. A global layer's static taps are the
+                // plain kernel, which the loader reorders lag-major.
+                let sq = ((self.k + 1) as f32).sqrt();
+                let fold = |taps: &[f32]| -> Vec<f32> {
+                    let mut o: Vec<f32> = taps.iter().map(|v| v / sq).collect();
+                    for ch in 0..taps.len() / self.k {
+                        o[ch * self.k + (self.k - 1)] += 1.0 / sq;
+                    }
+                    o
+                };
+                let kv_taps = |taps: &[f32], local: bool| if local { fold(taps) } else { taps.to_vec() };
+                owned.push((p("shortconv_k.weight"), vec![self.k as u64, kvdim as u64], kv_taps(&l.k_taps, l.local)));
+                owned.push((p("shortconv_v.weight"), vec![self.k as u64, kvdim as u64], kv_taps(&l.v_taps, l.local)));
+                if !l.k_dyn.is_empty() {
+                    owned.push((p("shortconv_k_dyn.weight"), vec![d as u64, (kvdim * self.k) as u64], l.k_dyn.clone()));
+                    owned.push((p("shortconv_v_dyn.weight"), vec![d as u64, (kvdim * self.k) as u64], l.v_dyn.clone()));
+                }
+                owned.push((p("shortconv_attn.weight"), vec![self.k as u64, d as u64], fold(&l.a_taps)));
+                owned.push((p("shortconv_mlp.weight"), vec![self.k as u64, d as u64], fold(&l.m_taps)));
+                for (c, (w, f, g)) in l.ctrl.iter().enumerate() {
+                    let names = ["q", "k", "v", "ffn"];
+                    let nm = names[c];
+                    owned.push((p(&format!("loop_{nm}_ctrl_down.weight")), vec![(2 * d) as u64, 2], w.clone()));
+                    owned.push((p(&format!("loop_{nm}_ctrl_forget.weight")), vec![2, d as u64], f.clone()));
+                    owned.push((p(&format!("loop_{nm}_ctrl_gain.weight")), vec![2, d as u64], g.clone()));
+                }
+                let ff = l.gate.len() / d;
+                owned.push((p("ffn_gate.weight"), vec![d as u64, ff as u64], l.gate.clone()));
+                owned.push((p("ffn_up.weight"), vec![d as u64, ff as u64], l.up.clone()));
+                owned.push((p("ffn_down.weight"), vec![ff as u64, d as u64], l.down.clone()));
+            }
+            let tensors: Vec<(&str, Vec<u64>, &[f32])> = owned
+                .iter()
+                .map(|(n, dm, dt)| (n.as_str(), dm.clone(), dt.as_slice()))
+                .collect();
+            write_gguf(path, &meta, &tensors);
+        }
+    }
+
+    fn rows_split(x: &[f32], d: usize) -> Vec<Vec<f32>> {
+        x.chunks(d).map(|r| r.to_vec()).collect()
+    }
+
     struct GlmFixture {
         e: usize,
         vocab: usize,
@@ -11827,6 +13575,61 @@ mod tests {
         assert_eq!(model.kv[2].0.len(), 16 * 2 * fixture.head_dim);
 
         let want = fixture.forward(&[5, 1, 4, 2]);
+        assert_eq!(logits.len(), want.len());
+        for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                "logit {i}: {a} != {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn inkling2_gguf_matches_a_reference_forward() {
+        let fixture = Inkling2Fixture::new(7);
+        let path =
+            std::env::temp_dir().join(format!("jxml-inkling2-{}.gguf", std::process::id()));
+        fixture.write_gguf(&path);
+        let result = (|| -> std::io::Result<(MoeModel, Vec<f32>)> {
+            let mut model = MoeModel::load(&path)?;
+            let logits = model.forward_tokens(&[3, 7, 1, 9])?;
+            Ok((model, logits))
+        })();
+        std::fs::remove_file(&path).ok();
+        let (model, logits) = result.unwrap();
+        let cfg = &model.cfg;
+
+        assert_eq!(cfg.arch, "inkling2_loop");
+        assert!(cfg.inkling2);
+        assert_eq!(model.layers.len(), 5);
+        // three looped layers rerun once on top of the five weight layers
+        assert_eq!(cfg.n_state, 8);
+        assert_eq!(cfg.loop_passes, fixture.passes);
+        assert_eq!(
+            (cfg.loop_start, cfg.loop_end),
+            (fixture.loop_start, fixture.loop_end)
+        );
+        assert_eq!(cfg.loop_rank, 2);
+        assert_eq!(cfg.res_block, fixture.block);
+        assert_eq!(cfg.sconv_k, fixture.k);
+        assert_eq!(cfg.d_rel, fixture.dr);
+        assert_eq!(cfg.rel_extent, fixture.ext);
+        assert_eq!(cfg.qk_clip, fixture.qk_clip);
+        assert_eq!(cfg.rel_clip, fixture.rel_clip);
+        assert_eq!(cfg.log_floor, fixture.log_floor);
+        assert_eq!(cfg.log_alpha, fixture.log_alpha);
+        for (l, want) in model
+            .layers
+            .iter()
+            .zip([Some(fixture.window), None, Some(fixture.window), None, Some(fixture.window)])
+        {
+            assert_eq!(l.window, want);
+        }
+        // only the loop band carries loop controllers
+        assert!(model.layers[0].loop_ctrl.is_empty() && model.layers[1].loop_ctrl.is_empty());
+        assert!(model.layers.iter().skip(2).all(|l| !l.loop_ctrl.is_empty()));
+
+        let want = fixture.forward(&[3, 7, 1, 9]);
         assert_eq!(logits.len(), want.len());
         for (i, (a, b)) in logits.iter().zip(&want).enumerate() {
             assert!(
